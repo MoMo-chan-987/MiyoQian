@@ -1,6 +1,6 @@
 # 原神实时便笺：原版米游签原理、接口协议与本次 fork 实现
 
-> 面向想理解原理并继续维护本 fork 的用户。除特别说明外，本文描述的是本仓库 2026-12-23 的代码与实测结果；文中的账号名、昵称、UID、数值均为虚构示例，不含任何真实凭据。范围是国服《原神》的只读实时便笺（含 Web 端 `1034` 人工人机验证）；国际服（HoYoLAB）暂不支持。
+> 面向想理解原理并继续维护本 fork 的用户。除特别说明外，本文描述的是本仓库 2026-12-23 的代码与实测结果；文中的账号名、昵称、UID、数值均为虚构示例，不含任何真实凭据。范围是国服《原神》的只读实时便笺（含首页预览、Web 端 `1034` 人工人机验证与 `serve --open-browser` 启动方式）；国际服（HoYoLAB）暂不支持。
 
 **先给结论**
 
@@ -8,6 +8,7 @@
 - `dailyNote` 是 `api-takumi-record.mihoyo.com` 上的只读 GET，请求带 V2 Cookie、DS2 签名与服务端签发的 `device_fp`；角色列表来自 `getUserGameRolesByCookie?game_biz=hk4e_cn`。
 - `5003`、`1034`、`-100` 分别属于设备/风控层、账号级人机验证、登录失效三类；`1034` 时 Web 便笺页会自动弹出米游社 Geetest，人工完成后换取短期 `x-rpc-challenge` 并自动重查；不自动打码、不绕过风控。
 - 「洞天财瓮」是存放「洞天宝钱」的容器，接口的 `home_coin` 是其中宝钱的数量。上限与积攒速度随账号状态变化，必须取接口返回值，不能写死为旧文档里的 160/2400，也不能假设永远是实测时的 200/2000。
+- Web 首页「签到」视图的账号面板下方有「便笺预览」，与便笺页共享同一份 `noteData`（不新增 API、进入便笺页不重复请求）；`serve --open-browser`（别名 `--open`）或 `run.bat` 会在服务实际监听后打开默认浏览器。
 
 ## 1. 原版米游签工作原理
 
@@ -78,17 +79,18 @@ DS 在构造每次请求时现算；`Verifier.send()` 在验证码重发时会�
 
 ### 1.6 调度、推送与 Web 控制台
 
-- **入口**：`main.py` 不带参数等价于 `serve`；带参数交给 `miyouqian/cli.py`（`init/login/run/serve/show/update`，本次新增 `note`）。`serve` 创建 `WebApp`，启动 `DailyScheduler`、`ExchangeScheduler`（商品兑换）和更新检查线程，用标准库 `ThreadingHTTPServer` 提供静态页面与 `/api/*`。
+- **入口**：`main.py` 不带参数等价于 `serve`；带参数交给 `miyouqian/cli.py`（`init/login/run/serve/show/update`，本次新增 `note`）。`serve` 创建 `WebApp`，启动 `DailyScheduler`、`ExchangeScheduler`（商品兑换）和更新检查线程，用标准库 `ThreadingHTTPServer`（子类 `WebConsoleHTTPServer`）提供静态页面与 `/api/*`。`serve` 还支持 `--open-browser`（别名 `--open`）：服务绑定实际端口后由后台线程调用默认浏览器打开 `web_console_url(host, actual_port)`，失败只记日志。
+- **启动脚本**：`run.bat` 现为受版本控制的 Windows 启动脚本（`uv run python main.py serve --open-browser` + `pause`，CRLF）；双击或桌面快捷方式指向它即可启动并自动打开浏览器，详见 §4.3。
 - **每日调度**：`service/scheduler.py::DailyScheduler` 按 `schedule.time` 算下一次基准时间，到点后在 `jitter_minutes` 内随机延迟再执行；`run_on_start` 可启动即跑；`run_now()`（Web「立即执行」）拒绝并发；配置改动通过 `reload()` 重算。`run_fn` 就是 `WebApp.run_all()`。
 - **任务编排**：`service/runner.py::run_tasks()` 遍历账号，按 `region` 分发国服/国际服；国服依次执行 `game_checkin`、`cloud_game_checkin`、`bbs_tasks`（开关在 `features`），单个阶段异常只记失败，不中断后面的阶段与账号。开启 `bbs_tasks` 时先确保有可信 `device_fp`；结束时 `save_config()` 落盘刷新后的 Cookie 与 fp。
 - **推送**：`service/notifier.py::send_task_push()` 根据任务输出判断成败，`push.error_only` 为真时只在失败时发。支持 pushplus、Server酱 Max、Telegram、OneBot QQ、QQ 官方机器人、钉钉、飞书、企业微信、邮箱、Gotify、MeoW 等渠道，模板在 `miyouqian/templates/push/`。CLI `run` 与 Web 调度共用这一入口；**便笺查询不发送推送**。
-- **Web 控制台**：`web.password` 存 SHA-256；登录会话 token 只在内存中，Cookie 名 `myq_token`（`HttpOnly; SameSite=Strict; Max-Age=604800`）。`need_auth` 为真时（未设密码，或监听非本机地址）`/api/*` 需登录；仅本机监听且已设密码时免登录。除 `/api/auth/*` 外都在认证之后处理；新增的 `GET /api/daily-note` 与两个 `POST /api/daily-note/verification/*` 也挂在这一层。
+- **Web 控制台**：`web.password` 存 SHA-256；登录会话 token 只在内存中，Cookie 名 `myq_token`（`HttpOnly; SameSite=Strict; Max-Age=604800`）。`need_auth` 为真时（未设密码，或监听非本机地址）`/api/*` 需登录；仅本机监听且已设密码时免登录。除 `/api/auth/*` 外都在认证之后处理；新增的 `GET /api/daily-note` 与两个 `POST /api/daily-note/verification/*` 也挂在这一层。前端首页（签到视图）内嵌便笺预览，与便笺页共享数据，见 §3.5。
 
 ### 1.7 关键模块表
 
 | 文件 | 职责 |
 | --- | --- |
-| `main.py`、`miyouqian/cli.py` | 入口、参数解析与子命令（`init/login/run/serve/show/update`，新增 `note`） |
+| `main.py`、`miyouqian/cli.py` | 入口、参数解析与子命令（`init/login/run/serve/show/update`，新增 `note`；`serve` 支持 `--open-browser`/`--open`） |
 | `miyouqian/auth/login.py` | 扫码/验证码登录、stoken 换票、`refresh_cookie_token()` |
 | `miyouqian/core/crypto.py` | 各类 DS 的计算（DS1 形态、`ds_x4`/`ds_x6`、换票 DS） |
 | `miyouqian/core/device.py` | 设备档案、getFp 申请与校验、真机导入、重置设备 |
@@ -101,8 +103,9 @@ DS 在构造每次请求时现算；`Verifier.send()` 在验证码重发时会�
 | `miyouqian/service/notifier.py` | 任务/兑换/更新推送与各渠道模板 |
 | `miyouqian/tasks/daily_note.py`（新增） | dailyNote 请求、响应归一化、错误归类与中文提示、时长格式化；1034 的 `createVerification`/`verifyVerification` 请求 |
 | `miyouqian/service/daily_note.py`（新增） | 多账号编排、确保 device_fp、按账号附加 challenge、汇总结果、CLI 文本输出 |
-| `miyouqian/service/web.py` | Web 控制台服务、认证、API 路由、静态资源；本次新增便笺查询、人工验证任务（600s）与 challenge 缓存（300s） |
-| `miyouqian/webui/index.html`、`app.css`、`app.js` | 控制台页面；本次新增「便笺」标签、卡片视图与复用登录组件的 Geetest 弹窗 |
+| `miyouqian/service/web.py` | Web 控制台服务、认证、API 路由、静态资源；本次新增便笺查询、人工验证任务（600s）与 challenge 缓存（300s）；`web_console_url()` / `open_browser_when_ready()` 实现 `--open-browser` |
+| `miyouqian/webui/index.html`、`app.css`、`app.js` | 控制台页面；本次新增「便笺」标签、卡片视图、首页便笺预览与复用登录组件的 Geetest 弹窗 |
+| `run.bat` | 受版本控制的 Windows 启动脚本：切到脚本目录、`uv run python main.py serve --open-browser`、`pause` |
 
 ## 2. 原神实时便笺接口协议
 
@@ -267,15 +270,24 @@ Web 便笺页在收到 `1034` 时走 game_record 的人工验证链。它与派�
 | `miyouqian/service/daily_note.py`（新） | `query_daily_notes(config, account_name=None, emit=None, challenges=None)`：无账号时返回空结果；有国服账号时先确保 device_fp；逐账号处理国服、国际服与未登录账号；把 Web 缓存的 `challenges`（按账号名）传给 `DailyNoteQuery`，CLI 不传；汇总 `{ok, queried_at, accounts}`。`format_daily_notes_text()` 负责 CLI 文本格式（1034 提示改为 Web「去验证」/ 命令行 App 兜底）。查询期间刷新到的 Cookie 或 fp 直接写回传入的 `config`，由调用方落盘。 |
 | `miyouqian/constants.py` | 新增 `GENSHIN_DAILY_NOTE_URL`、`GAME_RECORD_APP_VERSION=2.11.1`、`GAME_RECORD_REFERER`、`GAME_RECORD_USER_AGENT`、`GENSHIN_DAILY_NOTE_VERIFY_PATH`、`GAME_RECORD_CREATE_VERIFICATION_URL`、`GAME_RECORD_VERIFY_VERIFICATION_URL` 等常量；`core/crypto.py::ds_x4` 的 `r` 改为 `randint(100001, 200000)`，避开 100000 特例。 |
 | `miyouqian/core/updater.py` | fork 级来源适配：Git 源码更新与提交链接走 `MoMo-chan-987/MiyoQian`，`ARCHIVE_ALLOWED_DIRS` 加入 `docs`；GHCR 镜像路径仍为上游 `Marchen-orz/miyouqian`，本 fork 未发布镜像。 |
-| `miyouqian/cli.py` | 新增 `note` 子命令，别名 `daily-note`，支持 `--account`、`--json`；查询后总是 `save_config()`（即使失败，也可能已刷新 fp/Cookie）；输出文本或与 HTTP 同构的 JSON。`--json` 固定以 UTF-8 写出，Windows 重定向/管道给脚本时不会被转成 GBK。 |
-| `miyouqian/service/web.py` | `WebApp.daily_notes(account_name)`：在锁内复制配置后查询，日志组件为 `note`；取出未过期的 challenge 传给查询，并在带 challenge 仍命中 `daily_note` 风险码时清除该账号缓存；只把本次确实变化的 Cookie 与 fp 字段合并回 `self.config` 并保存，不整份覆盖用户其它配置。新增 `start_note_verification()` / `complete_note_verification()` 与两个 `POST /api/daily-note/verification/*` 路由；pending 记录 TTL 600s、challenge 缓存 TTL 300s，均在内存。`GET /api/daily-note` 沿用原有会话鉴权；`ValueError` 映射为 400，其余异常走原有 500。 |
-| `miyouqian/webui/index.html`、`app.css`、`app.js` | 顶部第三个「便笺」标签、`[data-view-panel="note"]`、操作区「刷新便笺」；首次进入自动加载、手动刷新、骨架屏、按账号/角色渲染卡片、错误卡片与空/整页失败状态；1034 时自动弹出/取消/去验证/完成自动重查，复用登录 Geetest 弹窗并兼容 v3/v4（详见 §3.5）。 |
-| `tests/test_daily_note.py`、`tests/test_note_qa.py`、`tests/test_note_verification.py`、`tests/test_note_verify_qa.py`、`README.md` | 离线单测共 **123** 个：`test_daily_note.py` 29 个（归一化、旧字段回退、DS2 向量、头、错误归类、刷新重试、服务层）；`test_note_qa.py` 46 个（独立 QA 的边界/契约用例，含 Windows `--json` 重定向 UTF-8 回归）；`test_note_verification.py` 21 个（create/verify 请求与 DS2、v3/v4、10306、trace/server、challenge 附加、pending/缓存 TTL、清缓存、不泄露 cookie 等）；`test_note_verify_qa.py` 27 个（独立 QA 的真实 HTTP 路由层、401/400/200、TTL、按账号 challenge、失败清理、只读与协议边界）。README 增加便笺与人工验证说明、弹窗截图。 |
+| `miyouqian/cli.py` | 新增 `note` 子命令，别名 `daily-note`，支持 `--account`、`--json`；查询后总是 `save_config()`（即使失败，也可能已刷新 fp/Cookie）；输出文本或与 HTTP 同构的 JSON。`--json` 固定以 UTF-8 写出，Windows 重定向/管道给脚本时不会被转成 GBK。`serve` 新增 `--open-browser`（别名 `--open`），并把布尔值传入 `command_serve()` / `serve()`。 |
+| `miyouqian/service/web.py` | `WebApp.daily_notes(account_name)`：在锁内复制配置后查询，日志组件为 `note`；取出未过期的 challenge 传给查询，并在带 challenge 仍命中 `daily_note` 风险码时清除该账号缓存；只把本次确实变化的 Cookie 与 fp 字段合并回 `self.config` 并保存，不整份覆盖用户其它配置。新增 `start_note_verification()` / `complete_note_verification()` 与两个 `POST /api/daily-note/verification/*` 路由；pending 记录 TTL 600s、challenge 缓存 TTL 300s，均在内存。`GET /api/daily-note` 沿用原有会话鉴权；`ValueError` 映射为 400，其余异常走原有 500。新增 `web_console_url(host, port)` 与 `open_browser_when_ready(url, emit, delay=0.35)`；`serve(..., open_browser=False)` 在实际端口监听后启动 daemon 线程，浏览器失败只记日志。`WebConsoleHTTPServer` 在 Windows 上关闭 `SO_REUSEADDR`（`allow_reuse_address = os.name != "nt"`），并让 `create_server()` 同时识别 Windows `10013/10048` 与 POSIX `EADDRINUSE/EACCES`，使端口已被另一个实例占用时真正顺延。 |
+| `miyouqian/webui/index.html`、`app.css`、`app.js`（仍仅改这 3 个前端文件） | 顶部第三个「便笺」标签、`[data-view-panel="note"]`、操作区「刷新便笺」；自动加载、手动刷新、骨架屏、按账号/角色渲染卡片、错误卡片与空/整页失败状态；1034 时自动弹出/取消/去验证/完成自动重查，复用登录 Geetest 弹窗并兼容 v3/v4。本次在签到视图新增首页「便笺预览」（`details[data-panel="note-preview"]`、`#notePreview`），与便笺页共享 `noteData`/加载器/倒计时（详见 §3.5）。 |
+| `run.bat`（受版本控制） | Windows 一键启动脚本（CRLF）：`@echo off`、`cd /d "%~dp0"`、`title MiyoQian`、`uv run python main.py serve --open-browser`、`pause`；`.gitignore` 不再忽略。 |
+| `tests/test_daily_note.py`、`tests/test_note_qa.py`、`tests/test_note_verification.py`、`tests/test_note_verify_qa.py`、`tests/test_launcher.py`、`tests/test_preview_launcher_qa.py`、`README.md` | 离线测试共 **158** 个：`test_daily_note.py` 29 个（归一化、旧字段回退、DS2 向量、头、错误归类、刷新重试、服务层）；`test_note_qa.py` 46 个（独立 QA 的边界/契约用例，含 Windows `--json` 重定向 UTF-8 回归）；`test_note_verification.py` 21 个（create/verify 请求与 DS2、v3/v4、10306、trace/server、challenge 附加、pending/缓存 TTL、清缓存、不泄露 cookie 等）；`test_note_verify_qa.py` 27 个（独立 QA 的真实 HTTP 路由层等）；`test_launcher.py` 14 个（`web_console_url`、打开成功/False/异常、实际端口、CLI 别名与 `run.bat` 内容/未被忽略）；`test_preview_launcher_qa.py` 21 个（独立 QA 的首页预览静态契约、启动器非阻塞/daemon/参数转发与端口漂移真实 bind，含 Windows `SO_REUSEADDR` 与 POSIX `EADDRINUSE` 回归）。README 增加便笺、首页预览、人工验证、启动器与弹窗截图说明。 |
 
 ### 3.3 数据流
 
 ```text
-CLI `python main.py note` / Web「便笺」→ GET /api/daily-note[?account=…]
+启动（可选）：serve --open-browser → 服务实际监听 → 后台约 0.35s 后 webbrowser.open(web_console_url(host, actual_port))
+
+页面首次加载：startApp → loadConfig → ensureNoteLoaded() → 首次 GET /api/daily-note → noteData（内存）
+  ├─ 首页「便笺预览」（签到视图，共享 noteData；1034 只显示提示 +「去验证」，不自动弹窗）
+  ├─ 进入便笺页：ensureNoteLoaded() 复用 noteData，不重复 GET；1034 时 maybeAutoVerifyNote() 才自动弹既有 Geetest
+  └─ 预览「刷新」/ 便笺页「刷新便笺」/ 重试 → loadDailyNote() → 更新同一 noteData 与两处视图
+        （顶部「刷新」与账号变更不会重查便笺；见 §3.5「预览的更新时机」）
+
+CLI `python main.py note` / Web 上述刷新 → GET /api/daily-note[?account=…]
                          ▼
            service.query_daily_notes(config, account_name, challenges=…)
              ├─ 无账号且未指定 account → {ok:true, accounts:[]}（空状态，正常）
@@ -292,7 +304,7 @@ CLI `python main.py note` / Web「便笺」→ GET /api/daily-note[?account=…]
                          ▼
         {ok, queried_at, accounts:[{name, region, region_label, roles[], errors[]}]}
              ├─ CLI：format_daily_notes_text() 或 --json（不弹窗；提示 Web/App 兜底）
-             └─ Web：JSON 响应 → 前端按 accounts → roles 渲染；1034 时继续：
+             └─ Web：JSON 响应 → 更新 noteData → 首页预览与便笺页渲染；1034 时继续：
 
 Web 1034 人工验证分支（仅浏览器前端触发；CLI / 调度 / 推送不参与）
   errors[stage=daily_note, retcode=1034, uid, server, trace_id]
@@ -347,21 +359,31 @@ Web 1034 人工验证分支（仅浏览器前端触发；CLI / 调度 / 推送�
 
 ### 3.5 前端便笺页
 
-本次在 `miyouqian/webui/` 把「便笺」加为第三个顶部标签（位于「签到」「兑换」之后），并调整三段滑块指示器与移动端布局；标签与面板带 `role="tab"`/`tabpanel`、`aria-controls`/`aria-labelledby` 关联。`[data-view-panel="note"]` 是视图容器，`[data-view-actions="note"]` 放「刷新便笺」按钮。首次切到便笺页时 `ensureNoteLoaded()` 自动请求一次 `/api/daily-note`；若遇到 1034 并完成人工验证，会再自动重查一次；之后离开再回来不会自动重查。刷新按钮、错误卡片「重试」/ 1034 的「去验证」或空状态的「重新查询」才会再次请求。加载中按钮禁用并显示「查询中…」、骨架屏与 `aria-busy="true"`；请求本身失败时显示「便笺加载失败」整页错误（`role="alert"`）与「重试」按钮，401 会提示刷新页面重新登录。
+本次在 `miyouqian/webui/` 把「便笺」加为第三个顶部标签（位于「签到」「兑换」之后），并调整三段滑块指示器与移动端布局；标签与面板带 `role="tab"`/`tabpanel`、`aria-controls`/`aria-labelledby` 关联。`[data-view-panel="note"]` 是视图容器，`[data-view-actions="note"]` 放「刷新便笺」按钮。首次打开 Web 控制台时，`startApp()` 在 `loadConfig()` 成功后调用 `ensureNoteLoaded()`，自动请求一次 `/api/daily-note`，结果存进首页预览与便笺页共享的 `noteData`；之后进入便笺页时因 `noteRequested` 已置位，不再重复 GET，离开再回来也不自动重查。重新请求只由用户操作触发：便笺页「刷新便笺」/错误重试/「去验证」、首页预览的「刷新」/「重试」/「去验证」，以及 1034 验证通过后的自动重查。若首次加载失败，`noteRequested` 仍为真，进入便笺页不会自动重试，需要点刷新/重试。加载中两处刷新按钮禁用并显示「查询中…」、骨架屏与 `aria-busy="true"`；请求本身失败时便笺页显示「便笺加载失败」整页错误（`role="alert"`）与「重试」按钮，401 会提示刷新页面重新登录。
 
 页面顶部有概览（原神角色数/账号数、下次回满、最近查询时间、待处理提示数），由前端根据 `roles/errors` 汇总，不是接口额外字段。下方按 `accounts → roles` 渲染卡片：角色昵称、UID、区服名与所属账号；「原粹树脂」当前/上限、进度条、回满倒计时（蓝青）；「洞天财瓮」当前/上限、进度条、回满倒计时并带「洞天宝钱」标签（琥珀金）；`home_coin` 为 `null`（或上限缺失/为 0）时显示「暂未开启洞天」占位（`resin` 缺失另有「暂未获取到原粹树脂数据」占位）；补充展示今日委托（含额外奖励已领/未领）、探索派遣、周本折扣与「更新于 …」时刻（`fetched_at`）。
 
 倒计时不是后台轮询：前端以 `queried_at` 校正本地时间偏移，每秒用 `full_at` 重算；到点只把文案改成「已到回满时间」并提示刷新核实，不会自行增加 `current` 数值。进度条带 `role="progressbar"`、`aria-valuemin=0`、`aria-valuemax`、`aria-valuenow` 与 `aria-valuetext`。每条错误卡片都以 `role="alert"` 呈现：按 `stage` 显示「账号提示 / 角色列表获取失败 / 实时便笺获取失败」标题、`nickname + UID`、错误码、`message`、`hint`；非 1034 错误带「重试」按钮，`stage="daily_note"` 且 `retcode=1034` 的错误带主按钮「去验证」（见下）。单个角色失败不会隐藏其它成功角色。无账号显示「还没有可查询的账号」（可前往账号管理）；无角色且无错误显示「暂无可查询的原神角色」空状态；有错误但无角色时显示错误卡片与说明。操作按钮可键盘触发，另用 `role="status"` 的隐藏区域播报加载与刷新结果。
 
-**1034 自动验证交互（本次新增）。** `loadDailyNote()` 成功后扫描 `accounts[].errors[]`，只收集 `stage="daily_note"`、`retcode=1034` 的项，按 `accountName|uid|1034` 生成 signature。`maybeAutoVerifyNote()` 只在便笺页当前可见、且存在与 `noteLastVerifySignature` 不同的目标时，对第一个目标调用 `startNoteVerification()`：`POST .../verification/start` → 按需加载 Geetest 脚本 → 弹出标题为「米游社安全验证」的弹窗（副标题说明完成后自动重查）→ 用户人工完成滑块 → 用验证对象 `POST .../verification/complete`（`id` + 三个 `geetest_*`）→ 成功后提示并 `loadDailyNote({autoVerify:false})` 自动重查。自动验证只在便笺页可见时触发：加载、`start` 或脚本加载在途时切走不会弹到其它页面（`start`/脚本 `await` 后再次检查 `activeView`）；切回便笺时若同一 1034 尚未验证，会自动弹一次。取消/关闭提示「已取消安全验证」，脚本加载或接口失败提示「安全验证失败：…」；这些情况都不会自动重弹。`noteVerifying` 防止同时发起多个验证；同一个 signature 的 1034 不会连续自动弹窗，只有手动刷新 / 普通重试把 `noteLastVerifySignature` 清空后，下一次加载才重新允许自动弹窗。1034 错误卡的「去验证」按钮会按当前数据找到对应 account/uid 后再发起；若验证后仍 1034，自动重查使用 `autoVerify:false`，回到错误卡等待用户刷新或点「去验证」，不形成循环。脚本加载失败时 `loadScriptOnce()` 会移除失败的 `<script>` 且不缓存 rejection，恢复网络后点「去验证」可重新加载并弹窗，无需刷新页面；每次重试会新申请一个验证任务，旧的 pending 最多滞留到 600s TTL 后清理。
+**首页便笺预览（本次新增）。** 首页「签到」视图的账号面板正下方、任务配置上方新增 `<details class="panel note-preview-panel" data-panel="note-preview" open>`「便笺预览」（小字「原粹树脂与洞天财瓮」），内容容器为 `#notePreview`（`role="region"`、`aria-label="便笺预览"`、`aria-busy`）。它不新增 API，直接共享 `noteData`、`loadDailyNote()`、`noteResourceState()`、`noteFormatRemaining()`、`noteNow()` 与 `updateNoteLive()`。`startApp()` 在 `loadConfig()` 成功后调用 `ensureNoteLoaded()` 自动加载一次；进入便笺页复用同一份数据（不重复 GET）。面板沿用既有 `initPanelState()`：`data-panel="note-preview"` 的展开/折叠状态写入 `localStorage`（`miyouqian.panels`），刷新后保留。
+
+预览按 `roles` 渲染紧凑角色列表：角色昵称、区服与账号、原粹树脂/洞天财瓮的当前值/上限、迷你进度条和回满倒计时；洞天财瓮带「洞天宝钱」标签，`home_coin` 无数据时显示「暂未开启洞天」（`resin` 无数据时显示「暂未获取到树脂数据」）。列表为 `role="list"`、`tabindex="0"`、`max-height: 336px` 可滚动（多角色时滚动、`role="listitem"`），并有 `focus-visible` 样式。底部显示「更新于 MM-DD HH:mm:ss」（取 `queried_at`，title 为完整日期）与「刷新」「查看完整便笺」按钮。状态：加载中显示「正在查询实时便笺…」+ 骨架屏并禁用刷新（`aria-busy="true"`）；整次请求失败显示 `role="alert"` 的「便笺加载失败」+ 错误文案 +「重试」；空账号显示「还没有可查询的账号」，无角色且无错误显示「暂无可查询的原神角色」（均 `role="status"`）；尚未加载时显示「便笺预览还没有加载」占位。动态昵称、账号名与错误文本都经既有 `escapeHtml()`/`escapeAttr()` 转义；加载/刷新结果用 `role="status"` 的 sr-only 区域播报；按钮均为原生 `button`，可键盘操作。
+
+预览里的 `errors`：仅对 `stage="daily_note"` 且 `retcode=1034` 的目标显示 `role="alert"` 的「需要完成人机验证」卡。徽标按唯一账号数显示：多账号为「N 个账号」；同一账号多个角色为「M 个角色」并说明「该账号有 M 个角色需要完成米游社安全验证」；单角色为「1 个账号」。卡片带说明和主按钮「去验证」；其它错误显示 `role="alert"` 错误卡（单条为 `message` + `hint`；多条为「N 条查询提示」+ 首条 `message` 与「其余 … 请查看完整便笺」，并提供「查看完整便笺」）。部分成功时角色照常显示、错误同时展示；有错误但无角色时先显示「本次没有获取到角色数据，下面是查询提示。」再列错误。**首页本身不会自动弹验证**：`maybeAutoVerifyNote()` 只在 `activeView === "note"` 时运行；在首页停留时，预览自动加载或点「刷新」/「重试」只重新 GET `/api/daily-note`（若加载期间已经切到便笺页，完成后按便笺页规则可自动弹一次）。点预览的「去验证」会清空 `noteLastVerifySignature` 并 `switchView("note")`，由便笺页的 `maybeAutoVerifyNote()` 复用同一 `noteData` 弹出既有 Geetest，不会再发 `/api/daily-note`；弹窗完成后自动重查会同时刷新预览。
+
+**预览的更新时机。** 预览不单独轮询，只在 `loadDailyNote()` 完成时更新：首次自动加载、预览自己的「刷新」/「重试」、便笺页「刷新便笺」/重试/「去验证」以及验证通过后的自动重查。顶部「刷新」（`refreshDashboard()` 只重载配置/状态并刷新账号余额）不会重查便笺；账号增删改/重新登录保存配置也不会自动重查预览——旧数据会保留到用户点预览「刷新」或进入便笺页手动刷新/触发验证。倒计时则每秒本地更新：`updateNoteLive()` 不再按视图跳过，`setInterval(updateNoteLive, 1000)` 会更新页面上所有 `data-note-until`（首页预览与便笺页都有），页面可见性变化时也会更新。
+
+**1034 自动验证交互（本次新增）。** `loadDailyNote()` 成功后扫描 `accounts[].errors[]`，只收集 `stage="daily_note"`、`retcode=1034` 的项，按 `accountName|uid|1034` 生成 signature。`maybeAutoVerifyNote()` 只在便笺页当前可见、且存在与 `noteLastVerifySignature` 不同的目标时，对第一个目标调用 `startNoteVerification()`：`POST .../verification/start` → 按需加载 Geetest 脚本 → 弹出标题为「米游社安全验证」的弹窗（副标题说明完成后自动重查）→ 用户人工完成滑块 → 用验证对象 `POST .../verification/complete`（`id` + 三个 `geetest_*`）→ 成功后提示并 `loadDailyNote({autoVerify:false})` 自动重查。自动验证只在便笺页可见时触发：加载、`start` 或脚本加载在途时切走不会弹到其它页面（`start`/脚本 `await` 后再次检查 `activeView`）；切回便笺时若同一 1034 尚未验证，会自动弹一次。首页预览的 1034 只显示提示；点预览「去验证」切到便笺页后，由 `applyViewState()` 调用 `maybeAutoVerifyNote()` 复用同一 `noteData` 自动弹一次，不额外 GET。取消/关闭提示「已取消安全验证」，脚本加载或接口失败提示「安全验证失败：…」；这些情况都不会自动重弹。`noteVerifying` 防止同时发起多个验证；同一个 signature 的 1034 不会连续自动弹窗，只有手动刷新 / 普通重试把 `noteLastVerifySignature` 清空后，下一次加载才重新允许自动弹窗（预览的「去验证」会先清空该标记）。1034 错误卡的「去验证」按钮会按当前数据找到对应 account/uid 后再发起；若验证后仍 1034，自动重查使用 `autoVerify:false`，回到错误卡等待用户刷新或点「去验证」，不形成循环。脚本加载失败时 `loadScriptOnce()` 会移除失败的 `<script>` 且不缓存 rejection，恢复网络后点「去验证」可重新加载并弹窗，无需刷新页面；每次重试会新申请一个验证任务，旧的 pending 最多滞留到 600s TTL 后清理。
 
 弹窗复用登录 AIGIS 使用的 `showGeetestDialog(data, {title, subtitle})`：v3 走 `initGeetest`，v4 走 `initGeetest4`，标题/副标题可传；进入验证时按需加载 `https://static.geetest.com/static/js/gt.0.4.9.js` 与 `https://static.geetest.com/v4/gt4.js`。弹窗带 `role="dialog"`、`aria-modal="true"`、`aria-labelledby`/`aria-describedby` 与 `tabindex="-1"`；打开时把焦点移到弹窗关闭按钮，把 `.shell` 设为 `inert` 与 `aria-hidden="true"`，Tab/Shift+Tab 圈定在弹窗内，点遮罩不关闭；Escape 与关闭按钮走同一条取消路径，不提交 complete。清理时恢复 `.shell` 与之前的焦点。常规便笺展示不引入外部资源；只有人工验证会访问 `static.geetest.com`，不新增 Python 依赖，也不改签到页与兑换页的既有逻辑。v3 是本次真实 account 实测通过的路径；v4 的弹窗初始化与前端分支仅做了形状兼容/模拟验证，真实 verify 字段与流程未实测（见 §5.1）。
 
 ### 3.6 取舍与未做的事
 
-- 便笺是**手动查询**：不进入 `DailyScheduler`，不参与 `run_tasks()`，不发送推送，也不会定时重新请求接口（只有本地倒计时）；1034 验证通过后的自动重查也只属于当前页面这一次用户操作。这避免把只读查询变成持续打接口的监控。
+- 便笺**不是定时任务**：首页预览在打开页面时自动加载一次，之后只在用户刷新/重试/完成验证等交互时请求；不进入 `DailyScheduler`，不参与 `run_tasks()`，不发送推送，也不会定时重新请求接口（只有本地倒计时）；1034 验证通过后的自动重查也只属于当前页面这一次用户操作。这避免把只读查询变成持续打接口的监控。
 - **只有人工过码，没有自动打码**：Web 把米游社下发的 Geetest 原样交给人完成，不接打码渠道、不模拟滑块；CLI 不弹窗；`5003`、`10035`、`10041` 不进入人工验证链，也不自动重试。
 - **pending 与 challenge 不持久化**：只存在 `WebApp` 内存（600s / 300s），重启即清、不写配置/凭证/日志；challenge 只是短期验证凭证，不保证跨进程复用。仍然 1034 时清缓存并回到错误卡，不自动循环。
+- **首页预览不是第二数据源**：它只是同一 `noteData` 的紧凑摘要，不新增 API、不单独轮询；首页不自动弹验证，预览的 1034 只给提示与「去验证」。顶部刷新、账号变更不会自动重查预览（见 §3.5），需要最新数据时手动点预览「刷新」。
+- **启动器只是便利入口**：`--open-browser` / `--open` 默认关闭，不改变无参数行为；浏览器打开失败只记日志、不阻塞服务。`run.bat` 仅面向 Windows；其它平台可直接用 `serve --open-browser`。
 - 不依赖固定的上限/速率计算回满时间；不把旧字段名硬编码为唯一来源；不虚构响应中缺少的恢复秒数。
 - 不新增 Python/前端包依赖、不改数据库/存储格式；设备与凭据继续复用原有 `config.yaml`、`data/credentials.yaml`。
 
@@ -369,11 +391,14 @@ Web 1034 人工验证分支（仅浏览器前端触发；CLI / 调度 / 推送�
 
 ### 4.1 Web 控制台
 
-1. 按 README 安装并以 `uv run python main.py`（或 `python main.py`）启动，打开终端显示的地址（默认 `http://127.0.0.1:5890`）。
-2. 在「账号」区域添加账号并完成扫码登录（或验证码登录）。便笺只查询已登录的国服账号；国际服账号会得到「暂不支持」说明。
-3. 点顶部 **便笺** 标签：第一次进入自动查询一次（若遇到 `1034`，完成人工验证后会自动重查）；右上角「刷新便笺」可重新获取。顶部概览汇总角色数、下次回满与待处理提示；每张角色卡片展示原粹树脂、洞天财瓮（洞天宝钱）、补充进度与最近更新时间，回满倒计时每秒本地更新（到点后刷新核实数值）。
-4. 若遇到 `1034`，页面会自动弹出「米游社安全验证」：按提示人工完成滑块后自动重新查询；取消、关闭或失败时，点错误卡上的「去验证」可重新发起，也可以先在米游社 App 打开一次「实时便笺」兜底。验证弹窗需要浏览器能访问 `static.geetest.com`。若报 `5003`，先到「设备信息」重新申请 `device_fp` 或稍后重试，不要连续点刷新；报登录失效，重新扫码登录。
-5. 没有配置账号、只配置了国际服账号或账号尚未登录时，页面按空状态或对应错误卡片展示，不显示虚假数值。
+1. 按 README 安装。以 `uv run python main.py`（无参数等价于 `serve`，默认不自动打开浏览器）启动，或 Windows 双击 `run.bat` / 直接运行 `python main.py serve --open-browser`（别名 `--open`，见 §4.3）；打开终端显示的地址或自动打开的地址（默认 `http://127.0.0.1:5890`，端口被占用时以实际端口为准）。
+2. 在「账号」区域添加账号并完成扫码登录（或验证码登录）。便笺只查询已登录的国服账号；国际服账号会得到「暂不支持」说明。账号新增/修改/重新登录保存后，首页预览不会自动重查，需要点一次预览的「刷新」。
+3. 首页「签到」视图的账号面板下方有「便笺预览」：打开页面后自动加载一次；按角色紧凑展示原粹树脂、洞天财瓮（洞天宝钱）的当前值/上限、迷你进度条与逐秒回满倒计时，支持「刷新」与「查看完整便笺」；角色较多时列表可滚动，面板展开/折叠会被记住。加载中显示骨架屏，整次请求失败可「重试」，没有账号/角色有对应空状态。
+4. 点顶部 **便笺** 标签查看完整卡片（与预览共享同一份数据，进入时不重复请求）：顶部概览汇总角色数、下次回满与待处理提示；每张角色卡片展示原粹树脂、洞天财瓮（洞天宝钱）、补充进度与最近更新时间；需要最新数值时点右上角「刷新便笺」。
+5. `1034` 的处理：首页预览只显示「需要完成人机验证」和「去验证」，**不会自动弹窗**；点「去验证」会切到便笺页并复用同一份数据自动弹出「米游社安全验证」，不额外发起查询。便笺页自身遇到 `1034` 会自动弹出验证：按提示人工完成滑块后自动重新查询；取消、关闭或失败时，点错误卡上的「去验证」可重新发起，也可以先在米游社 App 打开一次「实时便笺」兜底。验证弹窗需要浏览器能访问 `static.geetest.com`。若报 `5003`，先到「设备信息」重新申请 `device_fp` 或稍后重试，不要连续点刷新；报登录失效，重新扫码登录。
+6. 没有配置账号、只配置了国际服账号或账号尚未登录时，页面按空状态或对应错误卡片展示，不显示虚假数值。
+
+**预览更新时机提醒**：首页预览只随 `loadDailyNote()` 完成而更新（首次自动加载、预览「刷新」/「重试」、便笺页「刷新便笺」/重试、验证通过后的自动重查）。顶部「刷新」和账号增删改/重新登录不会自动重查预览，旧数据会保留到手动点预览「刷新」；预览不自动弹验证。详见 §3.5。
 
 ![米游社安全验证弹窗（实际截图，不含账号信息）](preview-verify.png)
 
@@ -436,7 +461,23 @@ CLI 不提供人工弹窗：`note` 的 1034 错误 `hint` 和文本末尾都会�
 
 **退出码（最终规则）**：没有配置任何账号（空状态）→ `0`；配置了账号且任意角色成功 → `0`；配置了账号却没有任何可展示角色（全部查询失败、无原神角色、未登录、仅国际服账号等）→ `1`。参数或配置加载异常（含指定账号不存在）也返回 `1`。`note` 不写 `logs/miyouqian.log`、不触发推送；查询中获得的 `device_fp` 与刷新后的 Cookie 会用 `save_config()` 保存（即使查询失败）。
 
-### 4.3 排错速查
+### 4.3 启动脚本与自动打开浏览器
+
+`serve` 新增 `--open-browser`（别名 `--open`），默认关闭；不传时行为与原来一致。它可与 `--host`/`--port` 同用，也可由 `run.bat` 或桌面快捷方式调用：
+
+```powershell
+uv run python main.py serve --open-browser
+uv run python main.py serve --open --port 5891
+```
+
+- **实际地址规则**：`web_console_url(host, actual_port)` 中，`host` 为空、`0.0.0.0`、`::` 或 `[::]` 时回落到 `127.0.0.1`；含冒号的 IPv6 会补成 `[host]`；其它地址原样使用。端口用 `create_server()` 实际监听的 `actual_port`：例如 5890 被占用而顺延到 5894 时，日志与浏览器打开的都是 `http://127.0.0.1:5894`。
+- **端口占用与 Windows 处理**：`create_server()` 使用 `WebConsoleHTTPServer` 子类；Windows 上 `allow_reuse_address = False`，避免两个实例同时绑定同一端口（Python 默认的 `SO_REUSEADDR` 在 Windows 上会允许双绑，导致第二次双击 `run.bat` 打开旧实例）。POSIX 保留地址复用。占用时 `bind` 抛出的 Windows `10013/10048` 或 POSIX `EADDRINUSE/EACCES` 都会继续尝试 `port..port+29`。修复后真实 Windows 验证：已有一个 MiyoQian 实例占用 5897 时，新 `serve --open-browser --port 5897` 日志报「端口 5897 被占用，已切换到 5898」，mock 浏览器收到 `http://127.0.0.1:5898` 且 HTTP 200；普通 socket 占用 5931 → 5932 的集成测试也保持通过；Windows 下占用者为另一个 `ThreadingHTTPServer` 的回归用例通过。
+- **打开时机与失败处理**：`serve()` 在 `create_server()` 成功绑定并 `app.start()` 之后，仅在 `open_browser=True` 时调用 `open_browser_when_ready(url, emit=…, delay=0.35)`：daemon 线程延迟约 0.35s 调 `webbrowser.open(url, new=2, autoraise=True)`。返回 `False` 时记「未能自动打开浏览器，请手动访问 …」；抛异常时记「自动打开浏览器失败: …；请手动访问 …」。两种情况都不阻塞/不停止 Web 服务。
+- **`run.bat`**：现为受版本控制的 Windows 启动脚本（`.gitignore` 已移除 `run.bat`），CRLF；内容为 `@echo off`、`cd /d "%~dp0"`、`title MiyoQian`、`uv run python main.py serve --open-browser`、`pause`。双击即可启动；`cd /d "%~dp0"` 让它从脚本所在目录运行，因此不依赖当前工作目录。
+- **桌面快捷方式**：只需把 `TargetPath` 指向 `run.bat` 的完整路径（现有 `MiyoQian.bat.lnk` 已是如此），不需要额外参数；也可以在 `run.bat` 上右键 →「发送到」→「桌面快捷方式」。「起始位置」不是必需，脚本会自行切换目录。
+- **验证**：2026-12-23 实测真实 `serve` 在 5899 端口启动后，mock 的 `webbrowser.open` 收到 `http://127.0.0.1:5899`，访问该地址返回 HTTP 200；`tests/test_launcher.py` 的 14 个离线用例覆盖 URL 规则、打开成功/False/异常、实际端口、`--open-browser`/`--open` 解析与 `run.bat` 内容/未被忽略；独立 QA 的 `tests/test_preview_launcher_qa.py` 21 例与真实子进程集成 7/7 覆盖普通占用、Windows `SO_REUSEADDR` 占用、`0.0.0.0`、浏览器失败、无参数不打开等（端口漂移缺陷修复后全部通过）。
+
+### 4.4 排错速查
 
 | 现象 | 优先检查 |
 | --- | --- |
@@ -447,6 +488,8 @@ CLI 不提供人工弹窗：`note` 的 1034 错误 `hint` 和文本末尾都会�
 | `-100`/`-111`/`10001` 或提示登录失效 | 程序已尝试 stoken 刷新；仍失败请重新扫码登录（v1 stoken 无法刷新） |
 | `-10001` 刷新后仍出现 | 检查 `x-rpc-app_version`/DS salt 配套、`User-Agent`、`Referer`、设备头；先用签到链路验证请求头 |
 | `home_coin` 为 `null` | 账号未开启尘歌壶，或该账号/接口未返回家园字段；属于正常占位 |
+| 首页预览不更新 / 仍显示旧账号 | 预览只在 `loadDailyNote()` 后更新；点预览「刷新」（或进便笺页「刷新便笺」）。顶部「刷新」、账号增删改/重新登录不会自动重查预览 |
+| `run.bat` 未自动打开浏览器 | 确认通过 `run.bat` 或 `serve --open-browser`/`--open` 启动；看终端日志中的实际 URL 并手动访问；浏览器失败不影响服务 |
 | Web 打不开/401 | 看终端实际端口；非本机监听或未设密码时按 README 完成 Web 登录/设密码 |
 
 ## 5. 限制、风控与隐私
@@ -459,6 +502,7 @@ CLI 不提供人工弹窗：`note` 的 1034 错误 `hint` 和文本末尾都会�
 - Web 人工验证要求浏览器能访问 `static.geetest.com` 加载 Geetest 脚本；脚本被网络、代理或扩展拦截时会加载失败（失败脚本不缓存，恢复网络后点「去验证」可重试），也可改用米游社 App 打开一次「实时便笺」兜底。CLI 始终不提供人工弹窗。
 - 本次实测 `createVerification` 返回 v3（`gt` + `challenge`），完整人工验证、verify 与重查均通过；v4 的初始化字段/`initGeetest4` 分支只做了形状兼容与模拟验证，若服务端改为 v4 且返回 `lot_number`/`captcha_output`/`pass_token`/`gen_time` 而非 `geetest_*` 三元组，当前 `complete` 字段映射不一定适用，需要再按实测适配。
 - `pending` 600s 与 challenge 缓存 300s 是本 fork 的本地 TTL；米游社服务端票据/凭证的实际有效期未公开。challenge 提前失效时，下一次请求若再次命中 1034（或其它 risk 码）会清缓存并需要重新验证；不要把它理解为可长期免验证。
+- 首页便笺预览不是独立数据源，也不轮询：它只随 `loadDailyNote()` 更新；顶部「刷新」、账号增删改/重新登录不会自动重查预览，旧数据可能保留到手动点预览「刷新」；首页不会自动弹 1034 验证。`--open-browser` 只是尝试调用系统默认浏览器，失败只记日志、不影响服务可访问；`run.bat` 仅面向 Windows。
 - 本次只覆盖国服原神；国际服、星铁/绝区零便笺、把便笺加入自动签到或推送都不在范围内。
 
 ### 5.2 风控边界（不承诺绕过）
@@ -469,9 +513,10 @@ CLI 不提供人工弹窗：`note` 的 1034 错误 `hint` 和文本末尾都会�
 
 ### 5.3 隐私与凭据
 
-- `data/credentials.yaml` 保存 `cookie`、`stoken`、`mid`、`stuid`；`config.yaml` 保存 `device.id`、`device.fp` 等设备标识；`logs/` 与 Web 日志可能包含账号名、角色昵称、UID。以上都应视为敏感数据：不要提交、不要发到群里或 issue，不要公开分享截图与请求抓包。仓库 `.gitignore` 已忽略 `config.yaml`、`data/`、`logs/`。
+- `data/credentials.yaml` 保存 `cookie`、`stoken`、`mid`、`stuid`；`config.yaml` 保存 `device.id`、`device.fp` 等设备标识；`logs/` 与 Web 日志可能包含账号名、角色昵称、UID。以上都应视为敏感数据：不要提交、不要发到群里或 issue，不要公开分享截图与请求抓包。仓库 `.gitignore` 已忽略 `config.yaml`、`data/`、`logs/`；`run.bat` 已不再被忽略（受版本控制），脚本本身不含凭据或账号信息。
 - 本次新增的 `/api/daily-note` 响应只包含展示所需的账号名/角色/数值/错误（错误可带 `server` 与请求追踪 `trace_id`），不返回 Cookie、stoken、device_fp。两个验证接口只返回完成滑块所需的 captcha 字段或状态，同样不含 Cookie、stoken、device_fp。设备信息与既有配置 API 的行为没有变化；Web 控制台在非本机监听时必须设置密码，请勿把它暴露给不可信网络。仅本机访问时也要注意同一台机器上的其他用户与浏览器扩展。
 - Web 人工验证数据：`pending` 与 `challenge` 只存在 `WebApp` 内存（600s / 300s），不写 `config.yaml`、`data/credentials.yaml`、日志或磁盘；日志只记录触发、任务创建、完成/失败等阶段、账号名与错误摘要，不记录 `gt`、`challenge`、`validate`、`seccode` 或缓存的 `x-rpc-challenge`。`/verification/start` 返回的 `gt`/`challenge` 等是完成滑块所必需的一次性挑战参数；`/verification/complete` 不回传 challenge 本体，`x-rpc-challenge` 仅由服务端附加到后续 `dailyNote` 请求。验证时浏览器会按需加载 `static.geetest.com` 脚本；`trace_id` 是请求追踪 ID，不是登录凭据。
+- 首页便笺预览复用同一份 `/api/daily-note` 数据，不新增接口/存储；预览里的昵称、账号名、错误文本均通过既有 `escapeHtml()`/`escapeAttr()` 转义。`--open-browser` 只把本机 Web 地址（如 `http://127.0.0.1:5890`）交给系统默认浏览器，不传递 Cookie、token 或 device_fp；`run.bat` 仅含启动命令，不包含凭据。
 - 文档、示例与测试数据均为虚构（`main`、`旅行者`、`100000001` 等）；真实 UID 与昵称不应写进提交、文档或公开日志。排查问题时只保留脱敏后的 `retcode`、错误信息与请求阶段。
 - 本项目的 MIT 协议只授予代码层面的权利，不改变 README 的免责声明：仅供学习与个人使用，请勿用于违反米哈游、米游社用户协议的场景。
 
@@ -479,9 +524,9 @@ CLI 不提供人工弹窗：`note` 的 1034 错误 `hint` 和文本末尾都会�
 
 **仓库内**
 
-- [README.md](../README.md)（原版米游签功能、部署、人工验证说明与免责声明）；核心源码：[auth/login.py](../miyouqian/auth/login.py)、[core/crypto.py](../miyouqian/core/crypto.py)、[core/device.py](../miyouqian/core/device.py)、[core/cookies.py](../miyouqian/core/cookies.py)、[core/verification.py](../miyouqian/core/verification.py)、[core/http.py](../miyouqian/core/http.py)
+- [README.md](../README.md)（原版米游签功能、部署、首页便笺预览、人工验证、启动器与免责声明）；核心源码：[auth/login.py](../miyouqian/auth/login.py)、[core/crypto.py](../miyouqian/core/crypto.py)、[core/device.py](../miyouqian/core/device.py)、[core/cookies.py](../miyouqian/core/cookies.py)、[core/verification.py](../miyouqian/core/verification.py)、[core/http.py](../miyouqian/core/http.py)
 - 任务与服务：[tasks/games.py](../miyouqian/tasks/games.py)、[tasks/bbs.py](../miyouqian/tasks/bbs.py)、[service/web.py](../miyouqian/service/web.py)、[service/runner.py](../miyouqian/service/runner.py)、[service/scheduler.py](../miyouqian/service/scheduler.py)、[service/notifier.py](../miyouqian/service/notifier.py)
-- 本次新增：[tasks/daily_note.py](../miyouqian/tasks/daily_note.py)、[service/daily_note.py](../miyouqian/service/daily_note.py)、[tests/test_daily_note.py](../tests/test_daily_note.py)、[tests/test_note_qa.py](../tests/test_note_qa.py)、[tests/test_note_verification.py](../tests/test_note_verification.py)、[tests/test_note_verify_qa.py](../tests/test_note_verify_qa.py)；文档配图：[preview-verify.png](preview-verify.png)
+- 本次新增：[tasks/daily_note.py](../miyouqian/tasks/daily_note.py)、[service/daily_note.py](../miyouqian/service/daily_note.py)、[tests/test_daily_note.py](../tests/test_daily_note.py)、[tests/test_note_qa.py](../tests/test_note_qa.py)、[tests/test_note_verification.py](../tests/test_note_verification.py)、[tests/test_note_verify_qa.py](../tests/test_note_verify_qa.py)、[tests/test_launcher.py](../tests/test_launcher.py)、[tests/test_preview_launcher_qa.py](../tests/test_preview_launcher_qa.py)、[run.bat](../run.bat)；文档配图：[preview-verify.png](preview-verify.png)
 
 **协议与社区资料**（以下链接访问于 2026-12-23；接口行为与社区经验请结合实测判断）
 

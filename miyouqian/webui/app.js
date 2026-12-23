@@ -3416,6 +3416,7 @@ function applyViewState(targetView, { direction = "", animateEnter = false } = {
     maybeAutoVerifyNote();
     updateNoteLive();
   }
+  if (targetView === "dashboard") updateNoteLive();
   scheduleLogFit();
 }
 
@@ -5111,11 +5112,20 @@ function noteRenderSummary() {
 
 function noteUpdateControls() {
   const button = $("noteRefreshBtn");
-  if (!button) return;
-  button.disabled = noteLoading;
-  button.classList.toggle("is-loading", noteLoading);
-  const label = $("noteRefreshLabel");
-  if (label) label.textContent = noteLoading ? "查询中…" : "刷新便笺";
+  if (button) {
+    button.disabled = noteLoading;
+    button.classList.toggle("is-loading", noteLoading);
+    const label = $("noteRefreshLabel");
+    if (label) label.textContent = noteLoading ? "查询中…" : "刷新便笺";
+  }
+  const previewButton = $("notePreviewRefreshBtn");
+  if (previewButton) {
+    previewButton.disabled = noteLoading;
+    previewButton.classList.toggle("is-loading", noteLoading);
+    previewButton.setAttribute("aria-busy", noteLoading ? "true" : "false");
+    const previewLabel = $("notePreviewRefreshLabel");
+    if (previewLabel) previewLabel.textContent = noteLoading ? "查询中…" : "刷新";
+  }
 }
 
 function noteResourceHtml(kind, resource, { roleLabel = "", fetchedAt = 0 } = {}) {
@@ -5562,6 +5572,7 @@ async function loadDailyNote({ autoVerify = true } = {}) {
   noteUpdateControls();
   noteRenderLoadingState();
   noteRenderSummary();
+  renderNotePreview();
   try {
     const data = await api("/api/daily-note", { cache: "no-store" });
     if (seq !== noteLoadSeq) return;
@@ -5577,6 +5588,7 @@ async function loadDailyNote({ autoVerify = true } = {}) {
     noteLoading = false;
     noteRenderReadyState();
     noteRenderSummary();
+    renderNotePreview();
     if (!noteVerificationTargets(data).length) {
       noteLastVerifySignature = "";
     }
@@ -5592,6 +5604,7 @@ async function loadDailyNote({ autoVerify = true } = {}) {
     noteSilenceAnnouncer();
     noteRenderErrorState();
     noteRenderSummary();
+    renderNotePreview();
   } finally {
     if (seq === noteLoadSeq) noteUpdateControls();
   }
@@ -5603,8 +5616,8 @@ function ensureNoteLoaded() {
 }
 
 function updateNoteLive() {
-  if (noteLoading || !noteData || activeView !== NOTE_VIEW) return;
-  noteRenderNextFullSummary();
+  if (noteLoading || !noteData) return;
+  if (activeView === NOTE_VIEW) noteRenderNextFullSummary();
   document.querySelectorAll("[data-note-until]").forEach((el) => {
     const until = noteNumber(el.dataset.noteUntil, 0);
     const wasFull = until <= 0;
@@ -5700,6 +5713,306 @@ async function startNoteVerification(accountName, error) {
   }
 }
 
+// ---- 首页便笺预览：与便笺页共享 noteData / 加载器 / 倒计时 -------------------
+function notePreviewCountdown(state) {
+  if (state.full) {
+    return { cls: " is-full", attr: ' data-note-until="0"', title: "已回满", text: "已回满" };
+  }
+  if (state.known && state.fullAt > 0) {
+    return {
+      cls: "",
+      attr: ` data-note-until="${Math.round(state.fullAt)}"`,
+      title: `预计 ${noteFormatDateTime(state.fullAt)} 回满`,
+      text: noteFormatRemaining(state.fullAt - noteNow()),
+    };
+  }
+  return {
+    cls: " is-unknown",
+    attr: "",
+    title: "接口没有给出回满时间",
+    text: "回满时间未知",
+  };
+}
+
+function notePreviewResourceHtml(kind, resource, { roleLabel = "", fetchedAt = 0 } = {}) {
+  const isCoin = kind === "home_coin";
+  const title = isCoin ? "洞天财瓮" : "原粹树脂";
+  const icon = isCoin ? "i-teapot" : "i-resin";
+  const rowClass = isCoin ? "note-preview-res--coin" : "note-preview-res--resin";
+  const tag = isCoin ? `<span class="note-preview-tag">洞天宝钱</span>` : "";
+  const state = noteResourceState(resource, fetchedAt);
+  if (!state) {
+    return `<div class="note-preview-res ${rowClass} note-preview-res--empty">
+      <span class="note-preview-res-icon" aria-hidden="true"><svg><use href="#${icon}"></use></svg></span>
+      <span class="note-preview-res-label">${title}</span>${tag}
+      <span class="note-preview-res-empty">${isCoin ? "暂未开启洞天" : "暂未获取到树脂数据"}</span>
+    </div>`;
+  }
+  const percent = Math.min(100, Math.max(0, (state.current / state.max) * 100));
+  const percentText = `${Math.round(percent * 10) / 10}%`;
+  const ariaNow = Math.min(state.current, state.max);
+  const countdown = notePreviewCountdown(state);
+  const valueText = `${state.current} / ${state.max}，${
+    state.full ? "已回满" : state.known ? countdown.text : "回满时间未知"
+  }`;
+  return `<div class="note-preview-res ${rowClass}">
+    <span class="note-preview-res-icon" aria-hidden="true"><svg><use href="#${icon}"></use></svg></span>
+    <span class="note-preview-res-label">${title}</span>${tag}
+    <span class="note-preview-res-value"><strong>${state.current}</strong><span> / ${state.max}</span></span>
+    <span class="note-preview-mini-bar" role="progressbar" aria-label="${escapeAttr(roleLabel ? `${roleLabel}的${title}` : title)}" aria-valuemin="0" aria-valuemax="${state.max}" aria-valuenow="${ariaNow}" aria-valuetext="${escapeAttr(valueText)}">
+      <span class="note-preview-mini-fill${state.current > 0 ? " has-value" : ""}" style="width:${percentText}"></span>
+    </span>
+    <span class="note-countdown note-preview-countdown${countdown.cls}"${countdown.attr} title="${escapeAttr(countdown.title)}">
+      <svg class="note-countdown-clock" aria-hidden="true"><use href="#i-clock"></use></svg>
+      <svg class="note-countdown-check" aria-hidden="true"><use href="#i-check"></use></svg>
+      <span data-note-countdown-text>${escapeHtml(countdown.text)}</span>
+    </span>
+  </div>`;
+}
+
+function notePreviewRoleHtml(role, accountName, queriedAt = 0) {
+  const nickname = String(role.nickname ?? "").trim() || "未命名角色";
+  const uid = String(role.uid ?? "").trim();
+  const serverName = String(role.server_name ?? role.server ?? "").trim();
+  const fetchedAt = noteNumber(role.fetched_at, 0) || noteNumber(queriedAt, 0);
+  const tone = notePickTone(`${uid}:${nickname}`);
+  const initial = noteInitial(nickname, "旅");
+  const metaParts = [];
+  if (serverName) metaParts.push(serverName);
+  if (accountName) metaParts.push(`账号 ${accountName}`);
+  const metaText = metaParts.join(" · ");
+  const roleLabel = accountName ? `${nickname}（${accountName}）` : nickname;
+  return `<article class="note-preview-role" role="listitem">
+    <div class="note-preview-role-head">
+      <span class="note-preview-avatar note-tone-${tone}" aria-hidden="true">${escapeHtml(initial)}</span>
+      <strong class="note-preview-name" title="${escapeAttr(nickname)}">${escapeHtml(nickname)}</strong>
+      ${
+        metaText
+          ? `<span class="note-preview-meta" title="${escapeAttr(metaText)}">${escapeHtml(metaText)}</span>`
+          : ""
+      }
+    </div>
+    ${notePreviewResourceHtml("resin", role.resin, { roleLabel, fetchedAt })}
+    ${notePreviewResourceHtml("home_coin", role.home_coin, { roleLabel, fetchedAt })}
+  </article>`;
+}
+
+function notePreviewAlertsHtml(data) {
+  const accounts = noteAccountsOf(data);
+  const targets = noteVerificationTargets(data);
+  const targetErrors = new Set(targets.map((target) => target.error));
+  const otherErrors = [];
+  accounts.forEach((account) => {
+    noteErrorsOf(account).forEach((error) => {
+      if (!targetErrors.has(error)) otherErrors.push(error);
+    });
+  });
+  const parts = [];
+  if (targets.length) {
+    const accountCount = new Set(targets.map((target) => target.accountName)).size;
+    let badge = "1 个账号";
+    let detail = "在便笺页完成米游社安全验证后会自动重新查询；也可以先在米游社 App 打开一次「实时便笺」。";
+    if (accountCount > 1) {
+      badge = `${accountCount} 个账号`;
+      detail = `${accountCount} 个账号需要完成米游社安全验证，完成后会自动重新查询。`;
+    } else if (targets.length > 1) {
+      badge = `${targets.length} 个角色`;
+      detail = `该账号有 ${targets.length} 个角色需要完成米游社安全验证，完成后会自动重新查询。`;
+    }
+    parts.push(`<div class="note-preview-alert note-preview-alert--verify" role="alert">
+      <span class="note-preview-alert-icon" aria-hidden="true"><svg><use href="#i-shield"></use></svg></span>
+      <div class="note-preview-alert-copy">
+        <div class="note-preview-alert-head">
+          <strong>需要完成人机验证</strong>
+          <span class="note-preview-alert-badge">${escapeHtml(badge)}</span>
+        </div>
+        <span class="note-preview-alert-detail">${escapeHtml(detail)}</span>
+      </div>
+      <button class="primary note-preview-verify-btn" type="button" data-note-preview-action="verify" title="前往便笺页完成米游社安全验证">
+        <svg><use href="#i-shield"></use></svg><span>去验证</span>
+      </button>
+    </div>`);
+  }
+  if (otherErrors.length) {
+    const first = otherErrors[0];
+    const message = String(first?.message ?? "").trim() || "查询失败，请稍后重试。";
+    const hint = String(first?.hint ?? "").trim();
+    const count = otherErrors.length;
+    const title = count > 1 ? `${count} 条查询提示` : message;
+    const detail =
+      count > 1
+        ? `${message}（其余 ${count - 1} 条请查看完整便笺）`
+        : hint || "可刷新重试，或查看完整便笺。";
+    parts.push(`<div class="note-preview-alert note-preview-alert--error" role="alert">
+      <span class="note-preview-alert-icon" aria-hidden="true"><svg><use href="#i-alert"></use></svg></span>
+      <div class="note-preview-alert-copy">
+        <div class="note-preview-alert-head">
+          <strong>${escapeHtml(title)}</strong>
+          ${count === 1 ? `<span class="note-preview-alert-badge">1 条提示</span>` : ""}
+        </div>
+        <span class="note-preview-alert-detail"${detail.length > 28 ? ` title="${escapeAttr(detail)}"` : ""}>${escapeHtml(detail)}</span>
+      </div>
+      <button class="ghost note-preview-alert-link" type="button" data-note-preview-action="open-note" title="查看完整便笺">
+        <span>查看完整便笺</span>
+      </button>
+    </div>`);
+  }
+  return parts.join("");
+}
+
+function notePreviewEmptyHtml(kind) {
+  if (kind === "no-accounts") {
+    return `<div class="note-preview-state note-preview-state--empty" role="status">
+      <span class="note-preview-state-icon" aria-hidden="true"><svg><use href="#i-user"></use></svg></span>
+      <div class="note-preview-state-copy">
+        <strong>还没有可查询的账号</strong>
+        <span>添加并登录国服账号后，这里会显示原粹树脂与洞天财瓮。</span>
+      </div>
+    </div>`;
+  }
+  return `<div class="note-preview-state note-preview-state--empty" role="status">
+    <span class="note-preview-state-icon" aria-hidden="true"><svg><use href="#i-note"></use></svg></span>
+    <div class="note-preview-state-copy">
+      <strong>暂无可查询的原神角色</strong>
+      <span>请确认账号已登录并绑定国服原神角色，然后刷新重试。</span>
+    </div>
+  </div>`;
+}
+
+function notePreviewIdleHtml() {
+  return `<div class="note-preview-state note-preview-state--idle">
+    <span class="note-preview-state-icon" aria-hidden="true"><svg><use href="#i-note"></use></svg></span>
+    <div class="note-preview-state-copy">
+      <strong>便笺预览还没有加载</strong>
+      <span>点击「刷新」获取原粹树脂与洞天财瓮的最新状态。</span>
+    </div>
+  </div>`;
+}
+
+function notePreviewErrorStateHtml() {
+  return `<div class="note-preview-state note-preview-state--error" role="alert">
+    <span class="note-preview-state-icon" aria-hidden="true"><svg><use href="#i-alert"></use></svg></span>
+    <div class="note-preview-state-copy">
+      <strong>便笺加载失败</strong>
+      <span>${escapeHtml(noteError || "查询实时便笺失败，请稍后重试。")}</span>
+    </div>
+    <button class="ghost note-preview-state-btn" type="button" data-note-preview-action="retry" title="重新查询实时便笺">
+      <svg><use href="#i-refresh"></use></svg><span>重试</span>
+    </button>
+  </div>`;
+}
+
+function notePreviewSkeletonHtml() {
+  const skRole = `<div class="note-preview-sk-role">
+    <div class="note-preview-sk-row">
+      <span class="sk sk-mini-avatar"></span>
+      <span class="sk" style="width:66px"></span>
+      <span class="sk" style="width:82px; margin-left:auto"></span>
+    </div>
+    <div class="note-preview-sk-row">
+      <span class="sk sk-mini-icon"></span>
+      <span class="sk" style="width:42px"></span>
+      <span class="sk" style="width:52px; margin-left:auto"></span>
+      <span class="sk sk-mini-bar"></span>
+    </div>
+    <div class="note-preview-sk-row">
+      <span class="sk sk-mini-icon"></span>
+      <span class="sk" style="width:42px"></span>
+      <span class="sk" style="width:52px; margin-left:auto"></span>
+      <span class="sk sk-mini-bar"></span>
+    </div>
+  </div>`;
+  return `<div class="note-preview-loading-block">
+    <p class="note-preview-loading" role="status"><span class="note-loading-spin" aria-hidden="true"></span><span>正在查询实时便笺…</span></p>
+    <div class="note-preview-skeleton" aria-hidden="true">${skRole}${skRole}</div>
+  </div>`;
+}
+
+function notePreviewFooterHtml() {
+  let updatedText = "尚未查询";
+  let updatedTitle = "";
+  if (noteLoading) {
+    updatedText = "正在更新…";
+  } else if (noteError) {
+    updatedText = "更新失败";
+  } else if (noteData) {
+    const at = noteQueriedAt(noteData);
+    updatedText = at ? `更新于 ${noteFormatDateTime(at, { withYear: false })}` : "更新时间未知";
+    updatedTitle = at ? noteFormatDateTime(at) : "";
+  } else if (noteRequested) {
+    updatedText = "尚未更新";
+  }
+  const loadingAttr = noteLoading ? ` disabled aria-busy="true"` : "";
+  return `<div class="note-preview-foot">
+    <span class="note-preview-updated"${updatedTitle ? ` title="${escapeAttr(updatedTitle)}"` : ""}>
+      <svg aria-hidden="true"><use href="#i-clock"></use></svg>${escapeHtml(updatedText)}
+    </span>
+    <div class="note-preview-actions">
+      <button class="ghost note-preview-refresh${noteLoading ? " is-loading" : ""}" id="notePreviewRefreshBtn" type="button" data-note-preview-action="refresh" aria-label="刷新便笺预览" title="重新查询实时便笺"${loadingAttr}>
+        <svg><use href="#i-refresh"></use></svg><span id="notePreviewRefreshLabel">${noteLoading ? "查询中…" : "刷新"}</span>
+      </button>
+      <button class="ghost note-preview-open" type="button" data-note-preview-action="open-note" title="打开完整便笺页查看更多信息">
+        <span>查看完整便笺</span><span class="note-preview-arrow" aria-hidden="true">→</span>
+      </button>
+    </div>
+  </div>`;
+}
+
+function renderNotePreview() {
+  const host = $("notePreview");
+  if (!host) return;
+  const footer = notePreviewFooterHtml();
+  if (noteLoading) {
+    host.setAttribute("aria-busy", "true");
+    host.innerHTML = `${notePreviewSkeletonHtml()}${footer}`;
+    return;
+  }
+  host.setAttribute("aria-busy", "false");
+  if (noteError) {
+    host.innerHTML = `${notePreviewErrorStateHtml()}${footer}`;
+    return;
+  }
+  if (!noteData) {
+    host.innerHTML = `${notePreviewIdleHtml()}${footer}`;
+    return;
+  }
+  const accounts = noteAccountsOf(noteData);
+  let roleCount = 0;
+  let errorCount = 0;
+  accounts.forEach((account) => {
+    roleCount += noteRolesOf(account).length;
+    errorCount += noteErrorsOf(account).length;
+  });
+  if (!accounts.length) {
+    host.innerHTML = `${notePreviewEmptyHtml("no-accounts")}${footer}`;
+    return;
+  }
+  if (roleCount === 0 && errorCount === 0) {
+    host.innerHTML = `${notePreviewEmptyHtml("no-roles")}${footer}`;
+    return;
+  }
+  const queriedAt = noteQueriedAt(noteData);
+  const roleHtml = [];
+  accounts.forEach((account) => {
+    const accountName = String(account.name ?? "").trim();
+    noteRolesOf(account).forEach((role) => {
+      roleHtml.push(notePreviewRoleHtml(role, accountName, queriedAt));
+    });
+  });
+  const alertsHtml = notePreviewAlertsHtml(noteData);
+  const rolesHtml = roleHtml.length
+    ? `<div class="note-preview-list" role="list" aria-label="角色便笺" tabindex="0">${roleHtml.join("")}</div>`
+    : "";
+  const noRoleHint =
+    roleCount === 0 && alertsHtml
+      ? `<p class="note-preview-mutedline">本次没有获取到角色数据，下面是查询提示。</p>`
+      : "";
+  const alerts = alertsHtml ? `<div class="note-preview-alerts">${alertsHtml}</div>` : "";
+  host.innerHTML = `<p class="note-sr-only" role="status">${escapeHtml(
+    `便笺预览已更新：共 ${roleCount} 位角色，${errorCount} 条提示。`,
+  )}</p>${noRoleHint}${rolesHtml}${alerts}${footer}`;
+}
+
 function bindNoteEvents() {
   const refresh = $("noteRefreshBtn");
   if (refresh) {
@@ -5732,11 +6045,31 @@ function bindNoteEvents() {
       }
     });
   }
-  if (typeof document !== "undefined") {
-    document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && activeView === NOTE_VIEW) updateNoteLive();
+  const preview = $("notePreview");
+  if (preview) {
+    preview.addEventListener("click", (event) => {
+      const target = event.target?.closest?.("[data-note-preview-action]");
+      if (!target || target.disabled) return;
+      const action = target.dataset.notePreviewAction;
+      if (action === "refresh" || action === "retry") {
+        if (noteLoading) return;
+        noteLastVerifySignature = "";
+        loadDailyNote();
+      } else if (action === "verify") {
+        // 清掉上次已尝试的验证标记，让进入便笺页时的既有自动弹窗重新触发；不额外发 GET。
+        noteLastVerifySignature = "";
+        switchView("note");
+      } else if (action === "open-note") {
+        switchView("note");
+      }
     });
   }
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) updateNoteLive();
+    });
+  }
+  renderNotePreview();
 }
 
 function bindEvents() {
@@ -5886,7 +6219,11 @@ function startApp() {
   initSelectArrows()
   injectArrowSymbol()
   loadConfig()
-    .then(refreshStatus)
+    .then(() => {
+      // 账号面板就绪后自动加载一次首页便笺预览；进入便笺页时复用同一份 noteData，不再重复请求。
+      ensureNoteLoaded();
+      return refreshStatus();
+    })
     .catch((error) => {
       if (isAuthError(error)) {
         checkAuthAndInit();

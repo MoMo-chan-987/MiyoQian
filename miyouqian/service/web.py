@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import errno
 import hashlib
 import io
 import json
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from http import HTTPStatus
@@ -2248,7 +2250,46 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({"ok": False, "error": message}, status=status)
 
 
-def serve(config_path: pathlib.Path, host: str, port: int) -> None:
+def web_console_url(host: str, port: int) -> str:
+    """构造本机浏览器能打开的 Web 控制台 URL（通配监听地址回落到 127.0.0.1）。"""
+
+    raw_host = str(host or "").strip()
+    if raw_host in ("", "0.0.0.0", "::", "[::]"):
+        display_host = "127.0.0.1"
+    elif raw_host.startswith("["):
+        display_host = raw_host
+    elif ":" in raw_host:
+        display_host = f"[{raw_host}]"
+    else:
+        display_host = raw_host
+    return f"http://{display_host}:{int(port)}"
+
+
+def open_browser_when_ready(
+    url: str,
+    emit: Callable[[str], None] | None = None,
+    delay: float = 0.35,
+) -> threading.Thread:
+    """服务开始监听后在后台打开默认浏览器；失败只记日志，不阻塞 Web 服务。"""
+
+    def run() -> None:
+        if delay > 0:
+            time.sleep(delay)
+        try:
+            opened = webbrowser.open(url, new=2, autoraise=True)
+        except Exception as exc:  # noqa: BLE001 - 浏览器启动失败不能影响服务
+            if emit:
+                emit(f"自动打开浏览器失败: {exc}；请手动访问 {url}")
+            return
+        if not opened and emit:
+            emit(f"未能自动打开浏览器，请手动访问 {url}")
+
+    thread = threading.Thread(target=run, name="miyouqian-open-browser", daemon=True)
+    thread.start()
+    return thread
+
+
+def serve(config_path: pathlib.Path, host: str, port: int, open_browser: bool = False) -> None:
     app = WebApp(config_path, host, port)
     Handler.app = app
     print_startup_banner("MYQ")
@@ -2267,14 +2308,13 @@ def serve(config_path: pathlib.Path, host: str, port: int) -> None:
     app.start()
 
     # 显示可访问的地址
+    url = web_console_url(host, actual_port)
+    app.log(f"Web 控制台已启动: {url}", "web")
     if host == "0.0.0.0":
         # 外网模式，显示本地访问地址
-        local_url = f"http://127.0.0.1:{actual_port}"
-        app.log(f"Web 控制台已启动: {local_url}", "web")
         app.log("外网访问请替换为实际 IP 地址", "web")
-    else:
-        url = f"http://{host}:{actual_port}"
-        app.log(f"Web 控制台已启动: {url}", "web")
+    if open_browser:
+        open_browser_when_ready(url, emit=lambda message: app.log(message, "web"))
 
     try:
         server.serve_forever()
@@ -2293,13 +2333,26 @@ def serve(config_path: pathlib.Path, host: str, port: int) -> None:
             subprocess.Popen([sys.executable, *sys.argv], close_fds=True)
 
 
-def create_server(host: str, port: int) -> tuple[ThreadingHTTPServer, int]:
+class WebConsoleHTTPServer(ThreadingHTTPServer):
+    """Web 控制台 HTTP 服务。
+
+    Windows 上 ``SO_REUSEADDR`` 允许多个监听者绑定同一端口，会让 ``create_server``
+    误以为端口可用，后启动的实例（--open-browser）打开的其实是旧实例。Windows 上
+    关闭地址复用，让 bind 抛出 10048 并触发端口顺延；POSIX 保留地址复用，便于重启。
+    """
+
+    allow_reuse_address = os.name != "nt"
+
+
+def create_server(host: str, port: int) -> tuple[WebConsoleHTTPServer, int]:
     last_error: OSError | None = None
     for candidate in range(port, port + 30):
         try:
-            return ThreadingHTTPServer((host, candidate), Handler), candidate
+            return WebConsoleHTTPServer((host, candidate), Handler), candidate
         except OSError as exc:
             last_error = exc
-            if getattr(exc, "winerror", None) not in (10013, 10048):
+            winerror = getattr(exc, "winerror", None)
+            posix_errno = getattr(exc, "errno", None)
+            if winerror not in (10013, 10048) and posix_errno not in (errno.EADDRINUSE, errno.EACCES):
                 raise
     raise OSError(f"端口 {port}-{port + 29} 都无法监听: {last_error}")
