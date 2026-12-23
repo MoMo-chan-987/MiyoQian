@@ -21,7 +21,9 @@ from urllib.parse import quote, urlparse
 
 import httpx
 
-GITHUB_OWNER = "Marchen-orz"
+# 本 fork 的 Git 源码更新与提交链接指向自己的仓库；预构建镜像仍来自上游。
+UPSTREAM_OWNER = "Marchen-orz"
+GITHUB_OWNER = "MoMo-chan-987"
 GITHUB_REPO_NAME = "MiyoQian"
 GITHUB_REPO = f"{GITHUB_OWNER}/{GITHUB_REPO_NAME}"
 GITHUB_BRANCH = "master"
@@ -32,7 +34,7 @@ GITHUB_ARCHIVE_URL = f"https://github.com/{GITHUB_REPO}/archive/refs/heads/{GITH
 
 GHCR_REGISTRY = "ghcr.io"
 # GHCR 镜像包名固定为 miyouqian（与 GitHub 仓库名 MiyoQian 拼写不同）
-GHCR_IMAGE_PATH = f"{GITHUB_OWNER.lower()}/miyouqian"
+GHCR_IMAGE_PATH = f"{UPSTREAM_OWNER.lower()}/miyouqian"
 GHCR_DEFAULT_IMAGE = f"{GHCR_REGISTRY}/{GHCR_IMAGE_PATH}:latest"
 DEFAULT_GHCR_MIRROR = "ghcr.nju.edu.cn"
 
@@ -57,7 +59,7 @@ ARCHIVE_ALLOWED_FILES = {
     "README.md",
     "LICENSE",
 }
-ARCHIVE_ALLOWED_DIRS = ("miyouqian", "docker")
+ARCHIVE_ALLOWED_DIRS = ("miyouqian", "docker", "docs")
 DEPENDENCY_FILES = {"pyproject.toml", "uv.lock", "requirements.txt"}
 # uv sync / uv run 换源或换 uv 版本时会自动重写 lock，不算用户修改，更新前直接还原
 AUTO_RESTORE_FILES = {"uv.lock"}

@@ -264,7 +264,7 @@ h2 {
 .view-switch {
   position: relative;
   display: inline-grid;
-  grid-template-columns: repeat(2, minmax(82px, 1fr));
+  grid-template-columns: repeat(3, minmax(82px, 1fr));
   align-items: center;
   justify-self: center;
   gap: 0;
@@ -281,7 +281,7 @@ h2 {
   top: 3px;
   bottom: 3px;
   left: 3px;
-  width: calc(50% - 3px);
+  width: calc((100% - 6px) / 3);
   border-radius: 7px;
   background: var(--primary);
   box-shadow: 0 2px 8px rgba(22, 141, 245, 0.24);
@@ -293,6 +293,10 @@ h2 {
 
 .view-switch[data-active-view="shop"]::before {
   transform: translate3d(100%, 0, 0);
+}
+
+.view-switch[data-active-view="note"]::before {
+  transform: translate3d(200%, 0, 0);
 }
 
 .view-switch button {
@@ -493,12 +497,14 @@ label span,
 }
 
 .view-panel.is-entering-forward > .app-layout,
-.view-panel.is-entering-forward > .shop-layout {
+.view-panel.is-entering-forward > .shop-layout,
+.view-panel.is-entering-forward > .note-layout {
   animation: view-body-lag-forward 290ms var(--view-ease-out) 30ms both;
 }
 
 .view-panel.is-entering-backward > .app-layout,
-.view-panel.is-entering-backward > .shop-layout {
+.view-panel.is-entering-backward > .shop-layout,
+.view-panel.is-entering-backward > .note-layout {
   animation: view-body-lag-backward 290ms var(--view-ease-out) 30ms both;
 }
 
@@ -607,8 +613,10 @@ label span,
   .view-panel.is-entering-backward,
   .view-panel.is-entering-forward > .app-layout,
   .view-panel.is-entering-forward > .shop-layout,
+  .view-panel.is-entering-forward > .note-layout,
   .view-panel.is-entering-backward > .app-layout,
   .view-panel.is-entering-backward > .shop-layout,
+  .view-panel.is-entering-backward > .note-layout,
   [data-view-actions].is-view-actions-leave,
   [data-view-actions].is-view-actions-enter {
     animation: none;
@@ -3382,4 +3390,1278 @@ a.star-modal-cta svg {
 
 .shop-plan > .shop-plan-foot {
   padding: 4px 10px 6px;
+}
+
+/* ---------------------------------------------------------------------------
+   实时便笺：原粹树脂 / 洞天财瓮
+   --------------------------------------------------------------------------- */
+.note-layout {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.note-overview {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px 22px;
+  padding: 16px 18px;
+  overflow: hidden;
+  border: 1px solid #cfe5f4;
+  border-radius: 10px;
+  background:
+    radial-gradient(360px 180px at 92% -30%, rgba(44, 183, 235, 0.18), transparent 70%),
+    radial-gradient(300px 160px at 62% 130%, rgba(248, 189, 66, 0.11), transparent 72%),
+    linear-gradient(118deg, #ffffff 0%, #f5fbff 52%, #edf8ff 100%);
+  box-shadow: 0 14px 34px -32px rgba(13, 110, 214, 0.55);
+}
+
+.note-overview-copy {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  min-width: 0;
+}
+
+.note-overview-mark {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  border: 1px solid rgba(22, 141, 245, 0.18);
+  border-radius: 12px;
+  color: var(--primary-strong);
+  background: linear-gradient(150deg, #ffffff 0%, #e2f4ff 100%);
+  box-shadow: 0 6px 16px -10px rgba(13, 110, 214, 0.55), inset 0 1px 0 #fff;
+}
+
+.note-overview-text {
+  min-width: 0;
+}
+
+.note-eyebrow {
+  margin: 0 0 2px;
+  color: var(--primary-strong);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  line-height: 1.5;
+}
+
+.note-overview h2 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 760;
+  line-height: 1.32;
+  overflow-wrap: anywhere;
+}
+
+.note-overview-desc {
+  margin: 3px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.note-summary {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(112px, 1fr));
+  gap: 8px;
+  margin: 0;
+  min-width: 0;
+}
+
+.note-summary-item {
+  min-width: 0;
+  padding: 8px 12px 9px;
+  border: 1px solid rgba(204, 226, 243, 0.92);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.8);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+.note-summary dt {
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.note-summary dd {
+  display: grid;
+  gap: 1px;
+  margin: 2px 0 0;
+  min-width: 0;
+}
+
+.note-summary dd strong {
+  color: var(--text);
+  font-size: 16px;
+  font-weight: 740;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.note-summary dd small {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.note-summary-item[data-tone="ok"] dd strong {
+  color: var(--ok);
+}
+
+.note-summary-item[data-tone="warn"] dd strong {
+  color: #99620b;
+}
+
+.note-summary-item[data-tone="danger"] dd strong {
+  color: var(--danger);
+}
+
+.note-content {
+  display: grid;
+  gap: 20px;
+  min-width: 0;
+}
+
+:where(.note-view) svg {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+:where(.note-view) .note-overview-mark svg {
+  width: 22px;
+  height: 22px;
+}
+
+/* 账号分组 */
+.note-account {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.note-account + .note-account {
+  margin-top: 2px;
+}
+
+.note-account-head {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+  padding: 0 2px;
+}
+
+.note-account-mark {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  color: #fff;
+  font-size: 15px;
+  font-weight: 760;
+  line-height: 1;
+  background: linear-gradient(145deg, #1c97f2 0%, #22b4d8 100%);
+  box-shadow: 0 6px 14px -8px rgba(22, 141, 245, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+
+.note-account-copy {
+  min-width: 0;
+}
+
+.note-account-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 8px;
+  min-width: 0;
+}
+
+.note-account-title-row h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 730;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.note-account-region {
+  flex: none;
+  padding: 1px 7px;
+  border: 1px solid #c9e1f5;
+  border-radius: 999px;
+  color: var(--primary-strong);
+  background: #eef8ff;
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+
+.note-account-sub {
+  margin: 1px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.note-account-sub-warn {
+  color: #99620b;
+  font-weight: 600;
+}
+
+/* 角色卡片 */
+.note-role-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 430px), 1fr));
+  gap: 12px;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.note-role {
+  position: relative;
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  padding: 15px 16px 13px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background:
+    radial-gradient(120% 100% at 100% 0%, rgba(22, 141, 245, 0.055), transparent 55%),
+    var(--panel);
+  box-shadow: 0 1px 2px rgba(16, 32, 51, 0.03), 0 16px 34px -32px rgba(13, 110, 214, 0.5);
+}
+
+.note-role-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.note-role-avatar {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 38px;
+  height: 38px;
+  border: 1px solid transparent;
+  border-radius: 50%;
+  font-size: 15px;
+  font-weight: 760;
+  line-height: 1;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7);
+}
+
+.note-tone-0 {
+  color: #0b6fd1;
+  background: #e2f2ff;
+  border-color: #c6e4fc;
+}
+
+.note-tone-1 {
+  color: #0f7a73;
+  background: #e0f7f3;
+  border-color: #c4ece6;
+}
+
+.note-tone-2 {
+  color: #99620b;
+  background: #fff2d9;
+  border-color: #f5e1b8;
+}
+
+.note-tone-3 {
+  color: #5750c7;
+  background: #ecebff;
+  border-color: #d9d6fa;
+}
+
+.note-role-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.note-role-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 8px;
+  min-width: 0;
+}
+
+.note-role-title-row h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 740;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.note-server {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  padding: 1px 7px 1px 5px;
+  border: 1px solid #d6e8f6;
+  border-radius: 999px;
+  color: #3f6a8c;
+  background: #f4faff;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.65;
+  white-space: nowrap;
+}
+
+.note-server svg {
+  width: 12px;
+  height: 12px;
+  stroke-width: 2;
+}
+
+.note-role-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 1px 6px;
+  margin: 1px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.note-uid {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: #4e687f;
+}
+
+.note-sep {
+  color: #b3c3d3;
+}
+
+/* 树脂 / 洞天宝钱 */
+.note-resources {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 215px), 1fr));
+  gap: 10px;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.note-resource {
+  display: grid;
+  gap: 8px;
+  align-content: start;
+  min-width: 0;
+  padding: 11px 12px 11px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+}
+
+.note-resource--resin {
+  border-color: #d5eaf7;
+  background: linear-gradient(140deg, #f2fbff 0%, #fbfdff 100%);
+}
+
+.note-resource--coin {
+  border-color: #f1e2c3;
+  background: linear-gradient(140deg, #fffaf1 0%, #fffdf9 100%);
+}
+
+.note-resource--empty {
+  border-style: dashed;
+}
+
+.note-resource-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.note-resource-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+}
+
+.note-resource--resin .note-resource-icon {
+  color: #0a7fd4;
+  background: #dbf1ff;
+  box-shadow: inset 0 0 0 1px rgba(22, 141, 245, 0.13);
+}
+
+.note-resource--coin .note-resource-icon {
+  color: #b27312;
+  background: #ffefcf;
+  box-shadow: inset 0 0 0 1px rgba(223, 152, 28, 0.18);
+}
+
+.note-resource-icon svg {
+  width: 18px;
+  height: 18px;
+}
+
+.note-resource-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.note-resource-heading h4 {
+  margin: 0;
+  color: #1c344c;
+  font-size: 13.5px;
+  font-weight: 700;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.note-resource-tag {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 999px;
+  color: #a1650a;
+  background: #fff0d0;
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.65;
+  white-space: nowrap;
+}
+
+.note-resource-amount {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  flex: none;
+  margin-left: auto;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.note-resource-amount strong {
+  font-size: 22px;
+  font-weight: 760;
+  line-height: 1;
+  letter-spacing: -0.01em;
+}
+
+.note-resource-amount span {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.note-resource--resin .note-resource-amount strong {
+  color: #0a6fc6;
+}
+
+.note-resource--coin .note-resource-amount strong {
+  color: #9b620c;
+}
+
+.note-bar {
+  position: relative;
+  height: 8px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: #e4f0f9;
+  box-shadow: inset 0 1px 2px rgba(16, 32, 51, 0.06);
+}
+
+.note-resource--coin .note-bar {
+  background: #f6ebd6;
+}
+
+.note-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #1d9bf0 0%, #46cfe2 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.38);
+  transition: width 420ms var(--view-ease-out);
+}
+
+.note-bar-fill.has-value {
+  min-width: 5px;
+}
+
+.note-resource--coin .note-bar-fill {
+  background: linear-gradient(90deg, #f0ae32 0%, #f8cc62 100%);
+}
+
+.note-resource-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 10px;
+  min-width: 0;
+}
+
+.note-countdown {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  color: #435f79;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+
+.note-resource--coin .note-countdown {
+  color: #7b5a22;
+}
+
+.note-countdown svg {
+  width: 13px;
+  height: 13px;
+  stroke-width: 2;
+}
+
+.note-countdown .note-countdown-check {
+  display: none;
+}
+
+.note-countdown.is-full {
+  color: var(--ok);
+}
+
+.note-countdown.is-full .note-countdown-clock {
+  display: none;
+}
+
+.note-countdown.is-full .note-countdown-check {
+  display: inline;
+}
+
+.note-countdown.is-unknown {
+  color: var(--muted);
+  font-weight: 550;
+}
+
+.note-resource--empty .note-resource-icon {
+  color: #7f99ae;
+  background: #eef4f9;
+  box-shadow: inset 0 0 0 1px rgba(98, 115, 137, 0.14);
+}
+
+.note-resource-empty {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-height: 44px;
+  padding: 3px 0 3px;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.note-resource-empty > svg {
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  color: #90a8bc;
+  stroke-width: 2;
+}
+
+.note-resource-empty strong {
+  display: block;
+  color: #40586e;
+  font-size: 12.5px;
+  font-weight: 650;
+  line-height: 1.5;
+}
+
+.note-resource-empty span {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+/* 今日委托 / 探索派遣 / 周本折扣 */
+.note-extra {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px 10px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #f8fbfe;
+}
+
+.note-extra-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  min-width: 0;
+}
+
+.note-extra-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  margin-top: 1px;
+  border-radius: 7px;
+  color: #4e7da0;
+  background: #eaf4fc;
+}
+
+.note-extra-icon svg {
+  width: 14px;
+  height: 14px;
+  stroke-width: 1.9;
+}
+
+.note-extra-copy {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+.note-extra-top {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0 5px;
+  min-width: 0;
+}
+
+.note-extra-label {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.55;
+  white-space: nowrap;
+}
+
+.note-extra-value {
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 730;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.note-extra-value span {
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.note-extra-note {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.note-extra-note.is-ok {
+  color: var(--ok);
+}
+
+.note-extra-note.is-warn {
+  color: #99620b;
+}
+
+.note-role-foot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  padding-top: 9px;
+  border-top: 1px dashed #e1ebf3;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.note-role-updated {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.note-role-updated svg {
+  width: 13px;
+  height: 13px;
+  stroke-width: 2;
+}
+
+/* 错误提示 */
+.note-error-list {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.note-error {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 10px 11px;
+  padding: 11px 12px;
+  border: 1px solid #f0d3d7;
+  border-radius: 8px;
+  background: linear-gradient(120deg, #fffafa 0%, #fff6f6 100%);
+}
+
+.note-error-icon {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  color: var(--danger);
+  background: #fdecec;
+}
+
+.note-error-icon svg {
+  width: 17px;
+  height: 17px;
+}
+
+.note-error-copy {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.note-error-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 7px;
+  min-width: 0;
+}
+
+.note-error-title {
+  color: #7c2733;
+  font-size: 13px;
+  font-weight: 720;
+  line-height: 1.5;
+}
+
+.note-error-who {
+  color: #6d4a50;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.note-error-code {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 999px;
+  color: #9a3341;
+  background: #fbe4e6;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.65;
+  font-variant-numeric: tabular-nums;
+}
+
+.note-error-message {
+  margin: 0;
+  color: #5f3940;
+  font-size: 12.5px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.note-error-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  margin: 0;
+  color: #765057;
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.note-error-hint svg {
+  width: 13px;
+  height: 13px;
+  margin-top: 3px;
+  color: #b77980;
+  stroke-width: 2;
+}
+
+.note-error-retry {
+  align-self: start;
+  min-height: 32px;
+  padding: 0 10px;
+  gap: 5px;
+  border-color: #eccbd0;
+  color: #8d2b38;
+  background: #fff;
+  font-size: 12px;
+}
+
+.note-error-retry:hover {
+  border-color: var(--danger);
+  color: var(--danger);
+  background: #fff5f5;
+}
+
+.note-error-retry svg {
+  width: 14px;
+  height: 14px;
+}
+
+.note-inline-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin: 0 2px;
+  padding: 9px 11px;
+  border: 1px solid #f1e1c3;
+  border-radius: 8px;
+  color: #7a5a20;
+  background: #fffaf0;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.note-inline-hint svg {
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+  stroke-width: 2;
+}
+
+.note-account-empty {
+  margin: 0;
+  padding: 14px 16px;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  color: var(--muted);
+  background: var(--panel-soft);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+/* 整页空状态 / 失败状态 */
+.note-state {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  padding: 30px 20px 28px;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  background: linear-gradient(180deg, #ffffff 0%, #f9fcff 100%);
+  text-align: center;
+}
+
+.note-state-icon {
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 46px;
+  margin-bottom: 4px;
+  border-radius: 14px;
+  color: var(--primary-strong);
+  background: #eaf6ff;
+  box-shadow: inset 0 0 0 1px rgba(22, 141, 245, 0.12);
+}
+
+.note-state-icon svg {
+  width: 22px;
+  height: 22px;
+}
+
+.note-state h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 730;
+  line-height: 1.45;
+}
+
+.note-state p {
+  max-width: 440px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.note-state-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.note-state-actions button {
+  min-height: 36px;
+}
+
+.note-state--error {
+  border-style: solid;
+  border-color: #eed3d7;
+  background: linear-gradient(180deg, #fffefe 0%, #fff8f8 100%);
+}
+
+.note-state--error .note-state-icon {
+  color: var(--danger);
+  background: #fdeeed;
+  box-shadow: inset 0 0 0 1px rgba(184, 59, 75, 0.14);
+}
+
+.note-state--error h3 {
+  color: #8d2b38;
+}
+
+/* 加载状态与骨架屏 */
+.note-loading-block {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.note-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 550;
+  line-height: 1.5;
+}
+
+.note-loading-spin {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  border: 2px solid #cfe5f6;
+  border-top-color: var(--primary);
+  border-radius: 50%;
+  animation: spin 800ms linear infinite;
+}
+
+.note-skeleton {
+  display: grid;
+  gap: 14px;
+}
+
+.note-skeleton-account {
+  display: grid;
+  gap: 10px;
+}
+
+.note-skeleton-account-head {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 0 2px;
+}
+
+.note-skeleton-account-copy {
+  display: grid;
+  gap: 6px;
+}
+
+.note-skeleton-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 430px), 1fr));
+  gap: 12px;
+}
+
+.note-skeleton-card {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  padding: 15px 16px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+}
+
+.note-skeleton-role {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.note-skeleton-role-copy {
+  display: grid;
+  flex: 1 1 auto;
+  gap: 6px;
+}
+
+.note-skeleton-resources {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 215px), 1fr));
+  gap: 10px;
+}
+
+.note-skeleton-resource {
+  display: grid;
+  gap: 9px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid #e2edf6;
+  border-radius: 8px;
+  background: #f8fbfe;
+}
+
+.note-skeleton-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.note-skeleton-extra {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  padding: 11px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #f8fbfe;
+}
+
+.sk {
+  display: block;
+  flex: none;
+  height: 11px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #e9f2f9 25%, #f7fbff 37%, #e9f2f9 63%);
+  background-size: 400% 100%;
+  animation: note-shimmer 1.5s ease infinite;
+}
+
+.sk-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+}
+
+.sk-avatar {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+}
+
+.sk-account-mark {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+}
+
+.sk-bar {
+  width: 100%;
+  height: 8px;
+}
+
+@keyframes note-shimmer {
+  0% {
+    background-position: 100% 0;
+  }
+  100% {
+    background-position: 0 0;
+  }
+}
+
+/* 脚注与读屏辅助 */
+.note-footnote {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 2px 2px 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.note-footnote svg {
+  width: 14px;
+  height: 14px;
+  margin-top: 3px;
+  color: #7e9ab1;
+  stroke-width: 2;
+}
+
+.note-sr-only {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+}
+
+#noteRefreshBtn:focus-visible,
+:where(.note-view) button:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+#noteRefreshBtn {
+  min-width: 126px;
+}
+
+@media (max-width: 1060px) {
+  .note-overview {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+
+  .note-summary {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .note-overview {
+    padding: 14px;
+  }
+
+  .note-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .note-role {
+    padding: 14px;
+  }
+
+  .note-skeleton-card {
+    padding: 14px;
+  }
+
+  .note-extra {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  .note-extra-item + .note-extra-item {
+    padding-top: 8px;
+    border-top: 1px dashed var(--line);
+  }
+
+  .note-error {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .note-error-retry {
+    grid-column: 2;
+    justify-self: start;
+  }
+
+  .note-state {
+    padding: 24px 14px 22px;
+  }
+}
+
+@media (max-width: 480px) {
+  .note-overview-copy {
+    align-items: flex-start;
+    gap: 10px;
+  }
+
+  .note-overview-mark {
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+  }
+
+  .note-overview h2 {
+    font-size: 18px;
+  }
+
+  .note-overview-desc {
+    font-size: 12.5px;
+  }
+
+  .note-summary-item {
+    padding: 8px 10px;
+  }
+
+  .note-summary dd strong {
+    font-size: 15px;
+  }
+
+  .note-role-head {
+    gap: 8px;
+  }
+
+  .note-role-avatar {
+    width: 34px;
+    height: 34px;
+  }
+
+  .note-account-mark {
+    width: 32px;
+    height: 32px;
+  }
+
+  .note-resource {
+    padding: 10px;
+  }
+
+  .note-resource-amount strong {
+    font-size: 20px;
+  }
+
+  .actions[data-view-actions="note"] {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sk,
+  .note-loading-spin {
+    animation: none;
+  }
+
+  .note-bar-fill {
+    transition: none;
+  }
 }

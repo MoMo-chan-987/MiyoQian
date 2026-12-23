@@ -26,6 +26,19 @@ ZZZ_ACT_API = "https://act-nap-api.mihoyo.com"
 
 ACCOUNT_ROLES_URL = f"{TAKUMI_API}/binding/api/getUserGameRolesByCookie"
 
+# 原神「实时便笺」：与游戏内便笺同源，只读查询原粹树脂和洞天财瓮（洞天宝钱）。
+# 该接口使用 4X salt 的 DS2（x-rpc-client_type=5），并要求带服务端签发的
+# x-rpc-device_fp；缺少指纹时接口会返回 5003（message 为空），不是登录失效。
+# 2026-12-23 实测：2.11.1 + PASSPORT_X4_SALT + 现有 getFp 设备指纹可用。
+GAME_RECORD_API = "https://api-takumi-record.mihoyo.com"
+GENSHIN_DAILY_NOTE_URL = f"{GAME_RECORD_API}/game_record/app/genshin/api/dailyNote"
+GAME_RECORD_APP_VERSION = "2.11.1"
+GAME_RECORD_REFERER = "https://webstatic.mihoyo.com/"
+GAME_RECORD_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
 
 def luna_endpoints(api: str, signgame: str) -> dict[str, Any]:
     """签到接口按游戏分路径（/event/luna/<signgame>/...），还必须带同名的 x-rpc-signgame 头。

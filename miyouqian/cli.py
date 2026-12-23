@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
 import sys
 
@@ -22,6 +23,7 @@ from .core.config import (
 from .core.http import ApiClient
 from .core.logs import append_log, configure_logger, format_line
 from .core.region import REGION_OS, account_region
+from .service.daily_note import format_daily_notes_text, query_daily_notes
 from .service.notifier import send_task_push
 from .service.runner import run_tasks
 
@@ -52,6 +54,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser("show", help="显示当前启用配置摘要")
 
+    note_parser = subparsers.add_parser(
+        "note",
+        aliases=["daily-note"],
+        help="查询原神原粹树脂与洞天财瓮（只读）",
+    )
+    note_parser.add_argument("--account", help="只查询指定账号，默认查询全部账号")
+    note_parser.add_argument("--json", action="store_true", help="输出 JSON，便于脚本处理")
+
     update_parser = subparsers.add_parser("update", help="检查并更新到 GitHub 最新版本")
     update_parser.add_argument("--check", action="store_true", help="仅检查更新，不执行拉取")
     update_parser.add_argument("--force", action="store_true", help="强制拉取更新（即使本地已是最新）")
@@ -75,6 +85,8 @@ def main(argv: list[str] | None = None) -> int:
             return command_serve(config_path, args.host, args.port)
         if args.command == "show":
             return command_show(config_path)
+        if args.command in ("note", "daily-note"):
+            return command_note(config_path, args.account, args.json)
         if args.command == "update":
             return command_update(
                 config_path,
@@ -195,6 +207,7 @@ def command_show(config_path: pathlib.Path) -> int:
         f"({cloud_games or '未选择'}; 已勾选 {cloud_account_count} 个账号)"
     )
     print(f"米游币社区任务: {config.get('features', {}).get('bbs_tasks', False)}")
+    print("实时便笺: 仅手动查询（Web「便笺」页或 `python main.py note`）")
     schedule = config.get("schedule", {})
     print(
         "每日调度: "
@@ -206,6 +219,32 @@ def command_show(config_path: pathlib.Path) -> int:
     web = config.get("web", {})
     print(f"Web 控制台（配置文件中的值，启动时可被命令行参数覆盖）: {web.get('host', '127.0.0.1')}:{web.get('port', 5890)}")
     return 0
+
+
+def command_note(config_path: pathlib.Path, account_name: str | None, as_json: bool) -> int:
+    config = load_config(config_path)
+    result = query_daily_notes(config, account_name)
+    # 查询期间可能申请了 device_fp，或用 stoken 刷新了 cookie；无论成功与否都落盘。
+    save_config(config_path, config)
+    if as_json:
+        _print_json_utf8(result)
+    else:
+        print(format_daily_notes_text(result))
+    has_roles = any(item.get("roles") for item in result.get("accounts") or [])
+    # 没有配置账号视为空状态；配置了账号却没有任何可展示角色（全部失败或无原神角色）返回 1。
+    return 0 if has_roles or not result.get("accounts") else 1
+
+
+def _print_json_utf8(payload: object) -> None:
+    """`--json` 固定输出 UTF-8，避免 Windows 重定向/管道时被转成 GBK 导致脚本解析失败。"""
+
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    buffer = getattr(sys.stdout, "buffer", None)
+    if buffer is not None:
+        buffer.write((text + "\n").encode("utf-8"))
+        buffer.flush()
+    else:
+        print(text)
 
 
 def command_update(

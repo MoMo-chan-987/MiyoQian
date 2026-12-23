@@ -38,7 +38,8 @@ def ds_x6(query: str = "", body: str = "") -> str:
 
 def ds_x4(query: str = "", body: str = "") -> str:
     t = str(int(time.time()))
-    r = str(random.randint(100000, 200000))
+    # UIGF 文档：随机数抽到 100000 时需替换成 642367；直接取 [100001, 200000] 等价且更简单。
+    r = str(random.randint(100001, 200000))
     sign = md5(f"salt={c.PASSPORT_X4_SALT}&t={t}&r={r}&b={body}&q={query}")
     return f"{t},{r},{sign}"
 

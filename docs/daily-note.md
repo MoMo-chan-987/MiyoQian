@@ -1,0 +1,399 @@
+# 原神实时便笺：原版米游签原理、接口协议与本次 fork 实现
+
+> 面向想理解原理并继续维护本 fork 的用户。除特别说明外，本文描述的是本仓库 2026-12-23 的代码与实测结果；文中的账号名、昵称、UID、数值均为虚构示例，不含任何真实凭据。范围是国服《原神》的只读实时便笺；国际服（HoYoLAB）暂不支持。
+
+**先给结论**
+
+- 原版米游签把登录换票、设备身份、任务执行、Web 控制台、调度和推送分成独立层；实时便笺沿用同一套 V2 凭据、设备档案与 HTTP 客户端，新增 `tasks/daily_note.py` 和 `service/daily_note.py`。
+- `dailyNote` 是 `api-takumi-record.mihoyo.com` 上的只读 GET，请求带 V2 Cookie、DS2 签名与服务端签发的 `device_fp`；角色列表来自 `getUserGameRolesByCookie?game_biz=hk4e_cn`。
+- `5003`、`1034`、`-100` 分别属于设备/风控层、账号级人机验证、登录失效三类；本 fork 只对登录态尝试刷新一次 cookie，不自动过码、不绕过风控。
+- 「洞天财瓮」是存放「洞天宝钱」的容器，接口的 `home_coin` 是其中宝钱的数量。上限与积攒速度随账号状态变化，必须取接口返回值，不能写死为旧文档里的 160/2400，也不能假设永远是实测时的 200/2000。
+
+## 1. 原版米游签工作原理
+
+原版米游签是一个带本地 Web 控制台的米游社签到工具：用米游社 App 扫码登录并保存 V2 凭据；按账号执行国服游戏社区签到、可选的云游戏签到、米游币社区任务与商品兑换；由常驻调度器每日执行，并通过多种渠道推送结果。下面按数据链路拆开，最后给出关键模块表。
+
+### 1.1 登录：扫码 → stoken → V2 Cookie
+
+国服账号的常规登录不需要手填 Cookie，流程实现于 `miyouqian/auth/login.py`：
+
+1. Web 控制台或 `python main.py login` 调用 `QRLogin.fetch()`：`POST https://passport-api.mihoyo.com/account/ma-cn-passport/app/createQRLogin`，取得二维码 `url` 与 `ticket`。
+2. `QRLogin.wait()` 每 2 秒轮询 `queryQRLoginStatus`，状态依次为 `Init` → `Scanned` → `Confirmed`；确认后返回 `stoken`（`v2_` 开头）、`mid` 与 `stuid`（来自 `user_info.aid`）。默认最多等 120 秒。
+3. `PassportLogin.get_additional_tokens()` 用 stoken 调 `POST https://passport-api.mihoyo.com/account/ma-cn-session/app/exchange` 两次：`dst_token_type=2` 换 `ltoken_v2`（约 365 天），`dst_token_type=4` 换 `cookie_token_v2`（约 48 小时）；请求体带 `src_token.token_type=1` 与 `mid`，外层由 `crypto.ds_exchange()` 签名。
+4. `core/cookies.py::build_cookie()` 把它们与 uid、mid 拼成网页 Cookie：`account_id_v2`、`account_mid_v2`、`cookie_token_v2`、`ltmid_v2`、`ltoken_v2`、`ltuid_v2`。正常登录只保存 V2 凭证，不再拼旧版 `ltuid`/`ltoken`。
+5. `core/config.py::save_config()` 把 `cookie`、`stuid`、`stoken`、`mid` 拆到 `data/credentials.yaml`，`config.yaml` 只写账号名、区服等普通配置；运行时 `load_config()` 再把两者合并到 `config["accounts"]`。注意：这是明文 YAML，不是加密存储，`data/` 与 `logs/` 都要按敏感目录对待。
+
+| 凭证 | 来源 | 用途与寿命 |
+| --- | --- | --- |
+| `stoken`（`v2_…`） | 扫码确认结果 | 换 `ltoken_v2` / `cookie_token_v2`；也用于米游币任务的 `stuid/stoken/mid` Cookie |
+| `ltoken_v2` | exchange `dst_token_type=2` | 查询绑定角色、游戏战绩与 `dailyNote` 等；约 365 天 |
+| `cookie_token_v2` | exchange `dst_token_type=4` | 游戏签到等；约 48 小时，过期更快 |
+| `mid` / `stuid` | 扫码结果 | V2 凭证的配对标识；拼 Cookie 与 stoken Cookie |
+
+`refresh_cookie_token()` 只在 `stoken` 以 `v2_` 开头且 uid、mid 可得时工作：重新 exchange 并重建整条 Cookie；v1 stoken 换不了 V2 凭证，只能重新扫码。`GameCheckin.run()` 每轮签到前会先刷新一次，因为 `cookie_token_v2` 只有 48 小时而角色查询可能仍放行；角色查询返回 `-100` 时也会刷新后重试。实时便笺在遇到登录类错误时复用同一刷新函数，只重试一次（见 §2.6）。Web 还支持短信验证码登录与 AIGIS 人机验证，但便笺不依赖这些，扫码登录已足够。
+
+### 1.2 设备身份：device_id、device_fp 与真机导入
+
+`miyouqian/core/device.py` 维护 `config.yaml` 里的 `device` 档案，所有带设备身份的请求共用它：
+
+- **device_id**：首次运行用 `uuid.uuid4()` 生成并长期保存；请求头 `x-rpc-device_id` 用它。`reset_device()` 会换新 id 并作废旧 fp。
+- **机型档案**：内置若干自洽的 Android 机型预设（品牌/型号/系统版本/API Level/SoC board），也可从真机抓包导入；`x-rpc-device_name`、`x-rpc-device_model`、`x-rpc-sys_version` 与 App WebView UA 都取自这里。项目不伪造传感器、电量等遥测，只有用户导入的 `ext_fields` 才原样发送。
+- **device_fp**：调用 `POST https://public-data-api.mihoyo.com/device-fp/api/getFp` 申请。请求体包含 `device_id`（16 位十六进制的 Android ID 形态）、`seed_id`、`seed_time`（毫秒）、`platform: "2"`、随机种子 `device_fp`、`app_name: "bbs_cn"`、`ext_fields`（JSON 字符串）和 `bbs_device_id`（本地 `device_id`）。
+- **成功判据**：`retcode == 0`、`data.code == "200"` 且返回的 `device_fp` 为 13 位十六进制。失败时 `data.device_fp` 可能只是回显种子，不能当指纹用。
+- **来源**：`server`（getFp 签发）、`imported`（真机抓包）与 `legacy`（旧版随机串）；只有前两者算可信。没有可信指纹时请求干脆不带 `x-rpc-device_fp`，不会用随机串顶替。申请失败会重试 3 次并有 60 秒冷却，避免登录与任务连续白等。
+
+### 1.3 DS 签名
+
+`miyouqian/core/crypto.py` 实现多种 DS，共性是 `t`（秒级时间戳）、`r`（随机数）和一次 MD5；差异在 salt、`b`（body）与 `q`（query）。所有 salt 都是公开的客户端常量，集中在 `miyouqian/constants.py`，会随 App 版本变化，并不是用户凭据。
+
+| 场景 | 函数 | MD5 输入 | 备注 |
+| --- | --- | --- | --- |
+| 游戏签到、角色发现、奖励查询 | `ds(web=True)` | `salt={BBS_WEB_SALT}&t={t}&r={r}` | `r` 为 6 位小写字母数字；`x-rpc-client_type=5`，配套 `BBS_VERSION=2.106.2` |
+| 米游社 App 社区接口 | `ds(web=False)` | `salt={BBS_SALT}&t={t}&r={r}` | 配套 App 版本的 K2 salt |
+| 社区签到 POST | `ds_x6(body=body)` | `salt={BBS_X6_SALT}&t={t}&r={r}&b={body}&q=` | `b` 必须是实际发送的 JSON 字符串 |
+| 二维码、云游戏、换票 | `ds_x4` / `ds_exchange` | `salt=…&t=…&r=…&b=…&q=…` | 各自 salt；`b` 为实际 body，本仓库这些调用 `q` 均为空 |
+| 实时便笺 GET | `ds_x4(query=query)` | `salt={4X}&t={t}&r={r}&b=&q={query}` | 4X salt；本 fork 的 App 版本取 `2.11.1`（实测组合），详见 §2.2 |
+
+DS 在构造每次请求时现算；`Verifier.send()` 在验证码重发时会重新调用请求构造函数，避免复用旧时间戳。DS 也依赖本机时钟，系统时间偏差过大会导致签名失败——Snap Genshin 的排障文档也把「本地设备时间不正确」列为实时便笺无数据的原因之一。
+
+> **接口事实会变**：UIGF 最新文档注明原神战绩类接口当前可以不带 DS，只需有效 Cookie；但 OneDragon 2026-11 的实测链路与 genshin-resin-widget 仍带 DS2，本 fork 也是在带 DS2 的情况下实测 `retcode=0`。因此这里保留 DS2；若将来接口再次变化，先以实测为准，不要把当前组合当成永久协议保证。
+
+### 1.4 游戏社区签到
+
+`miyouqian/tasks/games.py::GameCheckin` 负责 `games.enabled` 中的国服游戏（原神、星穹铁道、绝区零、崩坏3、未定事件簿、崩坏学园2、星布谷地）：
+
+- 每轮先刷新 Cookie；对每个游戏用 `getUserGameRolesByCookie?game_biz=<hk4e_cn 等>` 取绑定角色，先调 `info` 查 `is_sign`、`total_sign_day`、`first_bind`，未签到再 POST `sign`。路径为 `/event/luna/<signgame>/home|info|sign`，并带同名的 `x-rpc-signgame` 头；绝区零走 `act-nap-api`。旧的、不带游戏段的 `/event/luna/...` 正在灰度下线，部分账号会返回 `-500001`。
+- 奖励列表从 `home` 的 `awards` 取，按 `total_sign_day` 取对应奖励文案；已签到不重复提交；`first_bind` 会提示先手动签到一次；配置黑名单的用户跳过。签到接口返回 `-5003` 表示**今日已签到**，不要和便笺的 `+5003` 混淆。
+- 风控：`1034` 由 `core/verification.py::Verifier` 走 `createVerification → 打码 → verifyVerification → x-rpc-challenge 重发`（仅在启用验证码识别渠道时）；签到响应内部的 `success=1`（v3）或 `is_risk=true`（v4）表示内嵌极验，按 v3 的 `gt/challenge` 或 v4 的 `geetest_v4/v4_info` 识别后带校验头重发。未启用打码则把这笔记为失败/跳过。
+- 每个游戏之间按 `bbs.delay_seconds`（默认 1–3 秒）随机等待；单个角色异常只记失败，不中断其它角色与游戏。
+
+### 1.5 米游币社区任务
+
+`miyouqian/tasks/bbs.py::BbsTasks` 默认关闭，因为更容易触发验证码与风控：
+
+- 任务状态：`GET https://bbs-api.miyoushe.com/apihub/wapi/getUserMissionsState?point_sn=myb`，读取 `can_get_points`、`already_received_points`、`total_points` 与 `states`；`mission_id` 58/59/60/61（或 `mission_key`）分别对应社区签到、看帖、点赞、分享。
+- 智能模式（`bbs.smart_mode`）按 `states` 的 `happened_times`、`threshold`、`is_get_award` 计算还差几次；社区签到后会复查进度，若 `can_get_points` 归零就跳过后面的看帖、点赞、分享。手动模式按 `checkin/read/like/share` 开关与任务状态执行。
+- 社区签到 `POST /apihub/app/api/signIn` 使用 `ds_x6(body)`，`1008` 表示今日已签到。看帖、点赞、分享走 App 请求头：`stuid/stoken/mid` 拼成的 Cookie、`crypto.ds(web=False)` 与设备信息；点赞后默认自动取消（`cancel_like`）。
+- `1034` 同样由 `Verifier` 处理；这需要账号有 `stoken`。验证码渠道支持打码狗与自定义接口；未启用打码时 1034 只提示并跳过。间隔也由 `bbs.delay_seconds` 控制。
+
+### 1.6 调度、推送与 Web 控制台
+
+- **入口**：`main.py` 不带参数等价于 `serve`；带参数交给 `miyouqian/cli.py`（`init/login/run/serve/show/update`，本次新增 `note`）。`serve` 创建 `WebApp`，启动 `DailyScheduler`、`ExchangeScheduler`（商品兑换）和更新检查线程，用标准库 `ThreadingHTTPServer` 提供静态页面与 `/api/*`。
+- **每日调度**：`service/scheduler.py::DailyScheduler` 按 `schedule.time` 算下一次基准时间，到点后在 `jitter_minutes` 内随机延迟再执行；`run_on_start` 可启动即跑；`run_now()`（Web「立即执行」）拒绝并发；配置改动通过 `reload()` 重算。`run_fn` 就是 `WebApp.run_all()`。
+- **任务编排**：`service/runner.py::run_tasks()` 遍历账号，按 `region` 分发国服/国际服；国服依次执行 `game_checkin`、`cloud_game_checkin`、`bbs_tasks`（开关在 `features`），单个阶段异常只记失败，不中断后面的阶段与账号。开启 `bbs_tasks` 时先确保有可信 `device_fp`；结束时 `save_config()` 落盘刷新后的 Cookie 与 fp。
+- **推送**：`service/notifier.py::send_task_push()` 根据任务输出判断成败，`push.error_only` 为真时只在失败时发。支持 pushplus、Server酱 Max、Telegram、OneBot QQ、QQ 官方机器人、钉钉、飞书、企业微信、邮箱、Gotify、MeoW 等渠道，模板在 `miyouqian/templates/push/`。CLI `run` 与 Web 调度共用这一入口；**便笺查询不发送推送**。
+- **Web 控制台**：`web.password` 存 SHA-256；登录会话 token 只在内存中，Cookie 名 `myq_token`（`HttpOnly; SameSite=Strict; Max-Age=604800`）。`need_auth` 为真时（未设密码，或监听非本机地址）`/api/*` 需登录；仅本机监听且已设密码时免登录。除 `/api/auth/*` 外都在认证之后处理；新增的 `GET /api/daily-note` 也挂在这一层。
+
+### 1.7 关键模块表
+
+| 文件 | 职责 |
+| --- | --- |
+| `main.py`、`miyouqian/cli.py` | 入口、参数解析与子命令（`init/login/run/serve/show/update`，新增 `note`） |
+| `miyouqian/auth/login.py` | 扫码/验证码登录、stoken 换票、`refresh_cookie_token()` |
+| `miyouqian/core/crypto.py` | 各类 DS 的计算（DS1 形态、`ds_x4`/`ds_x6`、换票 DS） |
+| `miyouqian/core/device.py` | 设备档案、getFp 申请与校验、真机导入、重置设备 |
+| `miyouqian/core/verification.py` | 1034 验证链（`createVerification`/`verifyVerification`）与 App 请求头 |
+| `miyouqian/core/http.py` | httpx 封装：超时、连接/读重试、非 2xx 与 JSON 异常 |
+| `miyouqian/tasks/games.py` | 游戏社区签到（角色、奖励、签到、内嵌风控） |
+| `miyouqian/tasks/bbs.py` | 米游币任务状态、社区签到、看帖、点赞、分享 |
+| `miyouqian/service/runner.py` | 按账号、阶段编排任务；参数 `--games-only`/`--bbs-only`/`--game` |
+| `miyouqian/service/scheduler.py` | 每日调度、随机抖动、手动触发与状态 |
+| `miyouqian/service/notifier.py` | 任务/兑换/更新推送与各渠道模板 |
+| `miyouqian/service/web.py` | Web 控制台服务、认证、API 路由、静态资源 |
+| `miyouqian/tasks/daily_note.py`（新增） | dailyNote 请求、响应归一化、错误归类与中文提示、时长格式化 |
+| `miyouqian/service/daily_note.py`（新增） | 多账号编排、确保 device_fp、汇总结果、CLI 文本输出 |
+| `miyouqian/webui/index.html`、`app.css`、`app.js` | 控制台页面；本次新增「便笺」标签与卡片视图 |
+
+## 2. 原神实时便笺接口协议
+
+### 2.1 角色发现
+
+角色列表沿用现有游戏签到链路（`tasks/games.py::_get_roles`），不要求便笺自己的 DS2：
+
+- `GET https://api-takumi.mihoyo.com/binding/api/getUserGameRolesByCookie?game_biz=hk4e_cn`
+- 请求头：`DS` 为 `crypto.ds(web=True)`（基于 `BBS_WEB_SALT` 的轻量 DS，不是 §2.2 的 4X DS2）、`x-rpc-client_type: 5`、`x-rpc-app_version: 2.106.2`、`x-rpc-signgame: hk4e`、`x-rpc-channel: miyousheluodi`、`Origin`/`Referer: https://act.mihoyo.com/`、`X-Requested-With: com.mihoyo.hyperion`、移动端 WebView UA、`Cookie`、`x-rpc-device_id`。这条请求**不要求** `x-rpc-device_fp`。
+- 返回 `data.list[]`，每项含 `game_biz`、`game_uid`、`region`、`region_name`、`nickname`、`level` 等。本 fork 只保留 `game_biz == "hk4e_cn"`（字段缺失时保留）且 `region` 以 `cn_` 开头的角色；`uid = game_uid`，`server = region`。
+- 没有原神绑定角色时不会返回空成功，而是在 `errors` 里给出 `stage: "roles"`、`message: "未找到原神绑定角色"`；其它错误同理放进 `errors`，HTTP 仍为 200。
+
+> 公开资料里，UIGF 把同一端点记为 4X salt 的 DS2 + LToken；本 fork 沿用签到链路验证过的 BBS web salt 轻量 DS（`x-rpc-client_type=5` + `x-rpc-signgame`）。如果未来角色发现报 `-10001` 一类错误，先把现有游戏签到当作对照：签到链路能取得角色，说明登录与设备头正常，再核对 DS、salt 与 App 版本头，不必先怀疑便笺逻辑。
+
+### 2.2 `dailyNote` 请求：头表与 DS2
+
+```http
+GET https://api-takumi-record.mihoyo.com/game_record/app/genshin/api/dailyNote?role_id=<UID>&server=<region>
+```
+
+`role_id` 为原神 UID 的字符串形式，`server` 为角色所属区服（如 `cn_gf01`，即角色列表的 `region`）。本仓库先按 key 排序并 URL 编码生成 query，再把同一串用于 URL 与 DS 的 `q`。
+
+| 请求头 | 取值 / 来源 | 说明 |
+| --- | --- | --- |
+| `Cookie` | 账号的 V2 Cookie | 登录态；核心是 `ltoken_v2` 与 `ltmid_v2` 等，本 fork 的 V2 Cookie 完整键见 §1.1 |
+| `DS` | `crypto.ds_x4(query=query)` | DS2，见下方伪代码；4X salt 为 `xV8v4Qu54lUKrEYFZkJhB8cuOh9Asafs` |
+| `x-rpc-app_version` | `2.11.1` | 本 fork 与 4X salt 组合经实测可用；和游戏签到使用的 `2.106.2` 不是同一套 |
+| `x-rpc-client_type` | `5` | DS2 对应的客户端类型 |
+| `x-rpc-device_id` | `config.device.id` | 本地生成并长期保存的 UUID |
+| `x-rpc-device_fp` | `config.device.fp` | 服务端 getFp 签发或真机导入；缺失时省略此头（接口会返回 5003） |
+| `x-rpc-platform` | `4` | 请求使用口径；getFp 注册体里的 `platform` 是 `2` |
+| `Referer` | `https://webstatic.mihoyo.com/` | 与 `x-rpc-client_type=5` 的网页形态一致 |
+| `User-Agent` | 桌面 Chrome UA | 本仓库常量 `GAME_RECORD_USER_AGENT`：Windows Chrome/131.0.0.0；OneDragon 实测同形态可用 |
+| `Content-Type` | `application/json` | GET 无 body，保留用于与已验证请求一致 |
+
+本 fork 没有发送 `Origin`、`X-Requested-With`、`x-rpc-device_name`、`x-rpc-device_model`：OneDragon 的实测路径不带这些头也能通过，UIGF 则把它们列为多数接口需要、少数接口可选。本 fork 采用已验证的少头组合；若遇到 `-10001`，可对照补充。请求前，服务层会先尝试确保 `device_fp`（见 §2.3）。
+
+DS2 伪代码（与 `tasks/daily_note.py::build_note_query/build_note_headers`、`core/crypto.py::ds_x4` 对应；`t` 为 Unix 秒，`r` 为随机整数，`q` 必须与发出的 query 一致）：
+
+```python
+SALT_4X = "xV8v4Qu54lUKrEYFZkJhB8cuOh9Asafs"
+
+def ds2(query: dict) -> str:
+    t, r = int(time.time()), random.randint(100001, 200000)  # 避开 100000 -> 642367 特例
+    q = "&".join(f"{quote(str(k), safe='')}={quote(str(v), safe='')}" for k, v in sorted(query.items()))
+    b = ""                                                   # GET，body 为空
+    digest = md5(f"salt={SALT_4X}&t={t}&r={r}&b={b}&q={q}".encode("utf-8")).hexdigest()
+    return f"{t},{r},{digest}"                              # 放入 DS 请求头
+```
+
+典型 query 为 `role_id=100000001&server=cn_gf01`。`q` 必须与真正发出的 query 字符串一致；`t` 用当前 Unix 秒，`r` 的范围是 `[100001, 200000]`。UIGF 文档提到 `r=100000` 时要替换成 `642367`；直接取从 100001 起即可等价规避（本仓库 `ds_x4` 已采用该区间）。
+
+### 2.3 设备指纹、5003 与 1034
+
+**先确保指纹。** `service/daily_note.py::query_daily_notes()` 在查询任何国服账号前调用一次 `core.device.ensure_device_fp()`：已有来源为 `server` 或 `imported` 的 fp 就不会再发 getFp；没有则申请并写回 `config.device`（getFp 请求体与成功判据见 §1.2）。申请失败只记录提示并继续查询，此时请求不带 `x-rpc-device_fp`，很可能得到 5003。
+
+**5003（设备校验/风控层拒绝）。** 本次实测中，缺少有效 `device_fp` 时接口返回 `5003`（`message` 常为空）。本 fork 把它单独归类为「设备校验未通过」，`hint` 是到 Web 控制台「设备信息」重新申请 `device_fp` 或稍后重试；不会把它当登录失效去刷新 Cookie，也不自动重试。需要注意公开证据显示的边界：genshin-resin-widget 的 README 与 `src/api.js` 记录 5003 出现在 DS 校验之前，故意写错/不带 DS 也得到同样的 5003，换 UA、client_type、指纹、device_id 格式都无法绕过，但同一 Cookie 的角色接口仍可返回 0；gsuid_core 的相关 issue 也显示 getFp 获得的指纹不保证立刻可用，而真机抓包指纹可能可用。因此，重新申请 fp 是值得先做的排查，但不承诺一定解决；若持续失败，应暂停刷新、稍后再试或换网络环境评估，而不是连续撞门。
+
+**1034（账号级人机验证）。** UIGF 对 `api-takumi-record.mihoyo.com` 的说明是「请求遇到验证码」。genshin-resin-widget 把它描述为账号级人机验证，Snap Hutao 的讨论也提到获取便笺容易触发 1034；常见处置是在米游社 App 打开一次「我的角色 → 实时便笺」，或等待冷却（genshin-resin-widget 默认 30 分钟）。本次实现的便笺请求本身**不**调用 `createVerification`/自动打码；`make_api_error()` 直接返回「米游社要求完成人机验证（1034）」与 App 操作提示。角色发现请求仍走既有 `Verifier`，如果账号已配置打码渠道且那里返回 1034，会按原有验证链尝试；但不要因此认为便笺也自动过码。
+
+`10035`、`10041` 与 `1034` 同属社区所观察到的极验/风控族（genshin.py 的 `GEETEST_RETCODES` 口径；该集合也含 5003，但本 fork 按实测把 5003 单列为设备错误）。本 fork 在便笺错误归类中也把它们并入「需要人机验证」的提示；它们同样不是客户端能保证绕过的。
+
+### 2.4 响应字段与归一化
+
+响应外层是 `{"retcode": int, "message": str, "data": {...}}`；`retcode == 0` 且 `data` 为对象才算成功。下表字段均在 `data` 下，第四列是「本 fork 归一化后的位置」（结构见 §3.4）：
+
+| 响应字段 | 类型 | 含义 | 本 fork 映射 |
+| --- | --- | --- | --- |
+| `current_resin` | int | 当前原粹树脂 | `resin.current` |
+| `max_resin` | int | 树脂上限 | `resin.max`；实测 200，旧资料有 160，必须取接口值 |
+| `resin_recovery_time` | str（秒） | 距回满的剩余秒数；`"0"` 表示已满 | `resin.recovery_seconds`（int） |
+| `current_home_coin` | int | 洞天财瓮中已存的洞天宝钱 | `home_coin.current`；缺失时回退 `current_home_currency` |
+| `max_home_coin` | int | 洞天财瓮的存储上限 | `home_coin.max`；缺失时回退 `max_home_currency` |
+| `home_coin_recovery_time` | str（秒） | 距洞天财瓮回满的剩余秒数；`"0"` 表示已满 | `home_coin.recovery_seconds`（int）；缺失时回退 `home_currency_recovery_time` |
+| `finished_task_num`、`total_task_num`、`is_extra_task_reward_received` | int、int、bool | 旧式顶层：今日委托完成数、总数、额外奖励是否已领取 | `extra.commission.finished/total/extra_reward` |
+| `daily_task.finished_num`、`daily_task.total_num`、`daily_task.is_extra_task_reward_received` | int、int、bool | 新式嵌套的同一组委托信息 | 存在时优先于顶层旧字段，映射到 `extra.commission` |
+| `current_expedition_num`、`max_expedition_num` | int | 探索派遣进行数 / 上限 | `extra.expedition.current/max` |
+| `remain_resin_discount_num`、`resin_discount_num_limit` | int | 周本树脂折扣剩余次数 / 上限 | `extra.weekly_boss_discount.remaining/limit` |
+| `expeditions`、`transformer`、`daily_task.task_rewards`、`attendance_rewards`、`archon_quest_progress`、`calendar_url` 等 | — | 探索明细、质变仪、委托奖励、签到奖励、主线进度等 | 本次不展示，也不进入归一化结果 |
+
+缺省与旧字段回退：`resin` 正常都会返回；若整组树脂字段缺失，归一化会得到 `null`（正常接口不应出现）。`home_coin` 在未开启尘歌壶或接口未返回相关字段时为 `null`，前端显示「暂未开启洞天」类占位。`extra` 始终是对象；其中数值缺失按 0、`extra_reward` 缺失按 `false`。回退字段（`current_home_currency` 等）是本 fork 为旧版本/旧字段保留的兼容读取，当前公开文档与实测主要使用 `*_home_coin` 命名。
+
+### 2.5 回满时间语义与「洞天财瓮」命名
+
+- `resin_recovery_time` 与 `home_coin_recovery_time` 是**查询时刻起、到回满还差的秒数**，不是恢复速率，也不是绝对时间戳。`0` 表示已满。归一化后 `recovery_seconds` 为整数秒；接口未给出该字段时保留 `null`（`full_at` 也为 `null`），不会用 0 冒充「已满」。
+- `full_at = fetched_at + recovery_seconds`，均为 Unix 秒；`fetched_at` 是归一化该角色数据的本地时刻，`queried_at` 是本次查询结束时刻。服务器不推送后续变化；它是**一次查询一份快照**。前端用 `queried_at` 校正本地时间偏移后按 `full_at` 每秒重算倒计时；到点只改文案，不会自行增加 `current`，需刷新核实。
+- **原粹树脂**每 8 分钟恢复 1 点（公开资料），但接口返回的剩余秒数包含不足 8 分钟的进度，直接使用即可，不要用 `(max-current)*480` 重算。
+- **洞天财瓮 ≠ 另一种货币**：尘歌壶的「洞天财瓮」是容器，里面存放的是「洞天宝钱」；`current_home_coin` / `max_home_coin` 表示其中宝钱数量与容器存储上限。界面因此写作「洞天财瓮 120 / 2000（洞天宝钱）」，不要写成「洞天财瓮 120 / 2000 洞天财瓮」。
+- 上限和速度随账号状态变化：洞天财钱的搜聚速度与洞天仙力有关，存储上限与信任等阶有关（公开资料中上限从 300 到 2400 不等；本次实测账号为 2000）。所以既不要写死 2400，也不要把 2000 当常量；一律使用 `max_home_coin` 与 `home_coin_recovery_time`。
+
+### 2.6 错误码与重试策略
+
+| `retcode` / 场景 | 含义 | 本 fork 的处理 |
+| --- | --- | --- |
+| `0` | 成功 | `data` 归一化；单个角色失败不影响其它角色 |
+| `5003` | 设备校验未通过（缺/无效 device_fp，或设备/IP 层风控） | 归类为设备错误；提示重新申请 `device_fp` 或稍后重试；不自动重试，不当作登录失效 |
+| `1034` | 账号级人机验证 | 归类为风控；提示先在米游社 App 打开一次「实时便笺」；不自动打码重试 |
+| `10035`、`10041` | 同族极验/风控码 | 与 1034 同样提示 |
+| `-100`、`-111`、`10001` | 登录态/会话失效 | 先尝试用 stoken 刷新 Cookie；成功则原请求重试一次，仍失败提示重新扫码登录 |
+| `-10001` | UIGF 记为 invalid request（缺/错请求头）；本 fork 也归入可能的会话错误 | 同上一行先尝试刷新一次；若仍失败，应检查设备头、UA、App 版本与 DS，而不只是重新登录 |
+| `1008`、`-1` | 参数不匹配/参数错误（如 role_id 无效） | 按未知业务错误展示接口 message；对照角色列表、`role_id` 与 `server` |
+| 其它非 0 | 未分类业务错误 | 保留 `retcode` 与接口 `message`，给出稍后重试/在 App 确认便笺可打开的提示 |
+| HTTP 非 2xx、非 JSON、网络异常 | 传输层错误 | 不进入业务错误码分支；提示网络请求失败（`stage: daily_note` 或 `roles`） |
+
+重试策略只有一条自动路径：`AUTH_RETCODES = {-100, -111, -10001, 10001}` 触发一次 `refresh_cookie_token()`，成功后重放原请求一次；每个查询对象最多刷新一次。`-10001` 的分类在公开资料中存在歧义（UIGF 算请求头错误，社区组件算登录错误），所以若刷新后仍是它，优先检查请求头/版本配套。`5003` 与 `1034`/`10035`/`10041` 都**不会**被自动重试。HTTP 层 `ApiClient` 对 GET 的读超时/连接中断最多补试 2 次（约 1.5s、3s 退避），连接层另有 transport 重试；这些只针对传输失败，不针对 JSON 里的非 0 `retcode`。
+
+## 3. 本次 fork 的改动设计
+
+### 3.1 范围与不变量
+
+本次只在 fork 中新增**只读**查询：读取国服《原神》每个绑定角色的原粹树脂、洞天财瓮（洞天宝钱）数量与回满时间，附每日委托、探索派遣、周本折扣。不执行任何游戏内写操作，不改变签到、云游戏、米游币与商品兑换的功能逻辑；不把便笺并入每日调度或推送。国际服账号不查询，返回说明性错误。凭据仍只经既有配置与设备管理流程读写。
+
+除便笺外，本 fork 另有一处仓库级适配：`core/updater.py` 把 Git 源码更新与提交链接的 `GITHUB_OWNER` 指向 `MoMo-chan-987`，并让更新归档允许 `docs` 目录；GHCR 预构建镜像仍来自上游 `Marchen-orz/miyouqian`，本 fork 未发布镜像。
+
+### 3.2 新增模块与职责
+
+| 模块 | 本次实现 |
+| --- | --- |
+| `miyouqian/tasks/daily_note.py`（新） | `DailyNoteQuery`：角色发现、逐角色请求 `dailyNote`、登录态刷新、单角色异常隔离。`normalize_note()` 产出一份角色快照；`make_api_error()` 把 retcode 归类为带 `stage/retcode/message/hint` 的 `DailyNoteError`；`format_duration()` 生成中文时长；`build_note_query()` / `build_note_headers()` 保证 q 与实际 URL 一致并现算 DS。 |
+| `miyouqian/service/daily_note.py`（新） | `query_daily_notes(config, account_name=None, emit=None)`：无账号时返回空结果；有国服账号时先确保 device_fp；逐账号处理国服、国际服与未登录账号；汇总 `{ok, queried_at, accounts}`。`format_daily_notes_text()` 负责 CLI 文本格式。查询期间刷新到的 Cookie 或 fp 直接写回传入的 `config`，由调用方落盘。 |
+| `miyouqian/constants.py` | 新增 `GENSHIN_DAILY_NOTE_URL`、`GAME_RECORD_APP_VERSION=2.11.1`、`GAME_RECORD_REFERER`、`GAME_RECORD_USER_AGENT` 等常量；`core/crypto.py::ds_x4` 的 `r` 改为 `randint(100001, 200000)`，避开 100000 特例。 |
+| `miyouqian/core/updater.py` | fork 级来源适配：Git 源码更新与提交链接走 `MoMo-chan-987/MiyoQian`，`ARCHIVE_ALLOWED_DIRS` 加入 `docs`；GHCR 镜像路径仍为上游 `Marchen-orz/miyouqian`，本 fork 未发布镜像。 |
+| `miyouqian/cli.py` | 新增 `note` 子命令，别名 `daily-note`，支持 `--account`、`--json`；查询后总是 `save_config()`（即使失败，也可能已刷新 fp/Cookie）；输出文本或与 HTTP 同构的 JSON。`--json` 固定以 UTF-8 写出，Windows 重定向/管道给脚本时不会被转成 GBK。 |
+| `miyouqian/service/web.py` | `WebApp.daily_notes(account_name)`：在锁内复制配置后查询，日志组件为 `note`；只把本次确实变化的 Cookie 与 fp 字段合并回 `self.config` 并保存，不整份覆盖用户其它配置。`GET /api/daily-note` 沿用原有会话鉴权；`ValueError`（如账号名不存在）映射为 400，其余异常走原有 500。 |
+| `miyouqian/webui/index.html`、`app.css`、`app.js` | 顶部第三个「便笺」标签、`[data-view-panel="note"]`、操作区「刷新便笺」；首次进入自动加载、手动刷新、骨架屏、按账号/角色渲染卡片、错误卡片与空/整页失败状态（详见 §3.5）。 |
+| `tests/test_daily_note.py`、`tests/test_note_qa.py`、`README.md` | 离线单测：`test_daily_note.py` 覆盖归一化、旧字段回退、DS2 向量、头、错误归类、刷新重试、服务层；`test_note_qa.py` 是独立 QA 补充的 46 个边界/契约用例（含 Windows `--json` 重定向 UTF-8 回归）。README 增加便笺说明与使用示例。 |
+
+### 3.3 数据流
+
+```text
+CLI `python main.py note` / Web「便笺」→ GET /api/daily-note[?account=…]
+                         ▼
+           service.query_daily_notes(config, account_name)
+             ├─ 无账号且未指定 account → {ok:true, accounts:[]}（空状态，正常）
+             ├─ 指定账号不存在 → ValueError（Web 400 / CLI 报错）
+             ├─ 有国服账号 → ensure_device_fp() → 可能申请并写回 device.fp
+             └─ 逐账号：国际服 / 未登录 → errors[stage=account]；否则 DailyNoteQuery.run()
+                  ├─ GET getUserGameRolesByCookie?game_biz=hk4e_cn
+                  │    └─ 过滤 hk4e_cn / cn_*；无角色 → errors[stage=roles]
+                  └─ 每个角色 GET dailyNote?role_id=…&server=…
+                       ├─ retcode 0 → normalize_note() → roles[]
+                       ├─ 登录类 → stoken 刷新 Cookie → 重试一次
+                       └─ 5003 / 1034 / 其它 → errors[stage=daily_note]（带 uid、nickname）
+                         ▼
+        {ok, queried_at, accounts:[{name, region, region_label, roles[], errors[]}]}
+             ├─ CLI：format_daily_notes_text() 或 --json
+             └─ Web：JSON 响应 → 前端按 accounts → roles 渲染
+```
+
+`queried_at` 是服务返回前的时间；每个角色的 `fetched_at` 是归一化该角色时的本地时间，二者可能相差几秒。错误项的 `stage` 有三个层次：`account`（账号级：未登录、国际服）、`roles`（角色发现失败或无原神角色）、`daily_note`（单个角色查询失败）；`daily_note` 阶段的错误带 `uid`、`nickname`，`account`/`roles` 阶段不带。`errors` 与 `roles` 可以同时非空：一个角色失败不影响其它角色。
+
+### 3.4 HTTP 契约：`GET /api/daily-note`
+
+- **鉴权**：与其它 `/api/*` 相同——`need_auth` 为真时未登录返回 401 `{"ok": false, "error": "未登录"}`；只监听本机且已设置密码时按既有逻辑免登录。
+- **参数**：可选 `?account=<账号名>`；省略或空串表示全部账号。查询参数非法（例如指定的账号不存在）返回 HTTP 400 `{"ok": false, "error": "未找到账号: …"}`。
+- **成功**：HTTP 200，`{"ok": true, "queried_at": <Unix 秒>, "accounts": [...]}`。配置里没有任何账号且未指定 `account` 时也返回 200，`accounts` 为空数组。
+- **错误**：未登录账号、无原神角色、1034、5003、国际服不支持等都在 `accounts[].errors[]` 中，HTTP 仍是 200；只有请求参数非法或未预期异常才是 400/500。响应中不含 Cookie、stoken、device_fp。
+- **字段**：`accounts[].name/region/region_label`；`roles[]` 含 `uid/nickname/server/server_name/fetched_at/resin/home_coin/extra`；`errors[]` 含 `stage/message/hint`，角色级还有 `retcode/uid/nickname`（无 retcode 的异常类错误不带该键）。完整示例见 §4.2。
+
+`WebApp.daily_notes()` 在查询前后记录 `note` 组件的日志（开始、角色进度、结果汇总），会进入 Web 日志面板与 `logs/miyouqian.log`；其中可能包含账号名、角色昵称与 UID，属于和既有签到日志同级的本地敏感信息。
+
+### 3.5 前端便笺页
+
+本次在 `miyouqian/webui/` 把「便笺」加为第三个顶部标签（位于「签到」「兑换」之后），并调整三段滑块指示器与移动端布局；标签与面板带 `role="tab"`/`tabpanel`、`aria-controls`/`aria-labelledby` 关联。`[data-view-panel="note"]` 是视图容器，`[data-view-actions="note"]` 放「刷新便笺」按钮。首次切到便笺页时 `ensureNoteLoaded()` 自动请求一次 `/api/daily-note`，之后离开再回来不会自动重查；刷新按钮、错误卡片「重试」或空状态的「重新查询」才会再次请求。加载中按钮禁用并显示「查询中…」、骨架屏与 `aria-busy="true"`；请求本身失败时显示「便笺加载失败」整页错误（`role="alert"`）与「重试」按钮，401 会提示刷新页面重新登录。
+
+页面顶部有概览（原神角色数/账号数、下次回满、最近查询时间、待处理提示数），由前端根据 `roles/errors` 汇总，不是接口额外字段。下方按 `accounts → roles` 渲染卡片：角色昵称、UID、区服名与所属账号；「原粹树脂」当前/上限、进度条、回满倒计时（蓝青）；「洞天财瓮」当前/上限、进度条、回满倒计时并带「洞天宝钱」标签（琥珀金）；`home_coin` 为 `null`（或上限缺失/为 0）时显示「暂未开启洞天」占位（`resin` 缺失另有「暂未获取到原粹树脂数据」占位）；补充展示今日委托（含额外奖励已领/未领）、探索派遣、周本折扣与「更新于 …」时刻（`fetched_at`）。
+
+倒计时不是后台轮询：前端以 `queried_at` 校正本地时间偏移，每秒用 `full_at` 重算；到点只把文案改成「已到回满时间」并提示刷新核实，不会自行增加 `current` 数值。进度条带 `role="progressbar"`、`aria-valuemin=0`、`aria-valuemax`、`aria-valuenow` 与 `aria-valuetext`。每条错误卡片都以 `role="alert"` 呈现：按 `stage` 显示「账号提示 / 角色列表获取失败 / 实时便笺获取失败」标题、`nickname + UID`、错误码、`message`、`hint` 与「重试」按钮；单个角色失败不会隐藏其它成功角色。无账号显示「还没有可查询的账号」（可前往账号管理）；无角色且无错误显示「暂无可查询的原神角色」空状态；有错误但无角色时显示错误卡片与说明。操作按钮可键盘触发，另用 `role="status"` 的隐藏区域播报加载与刷新结果。页面不引入外部资源或新依赖，也不改签到页与兑换页的既有逻辑。
+
+### 3.6 取舍与未做的事
+
+- 便笺是**手动查询**：不进入 `DailyScheduler`，不参与 `run_tasks()`，不发送推送，也不会定时重新请求接口（只有本地倒计时）；这避免把只读查询变成持续打接口的监控。
+- 便笺自身的 `1034` 不做自动打码：社区资料把它描述为账号级风控，拿它反复试打码可能只增加记录；直接让用户去 App 打开一次便笺更可控。
+- 不依赖固定的上限/速率计算回满时间；不把旧字段名硬编码为唯一来源；不虚构响应中缺少的恢复秒数。
+- 不新增第三方依赖、不改数据库/存储格式；设备与凭据继续复用原有 `config.yaml`、`data/credentials.yaml`。
+
+## 4. 使用方式
+
+### 4.1 Web 控制台
+
+1. 按 README 安装并以 `uv run python main.py`（或 `python main.py`）启动，打开终端显示的地址（默认 `http://127.0.0.1:5890`）。
+2. 在「账号」区域添加账号并完成扫码登录（或验证码登录）。便笺只查询已登录的国服账号；国际服账号会得到「暂不支持」说明。
+3. 点顶部 **便笺** 标签：第一次进入自动查询一次；右上角「刷新便笺」可重新获取。顶部概览汇总角色数、下次回满与待处理提示；每张角色卡片展示原粹树脂、洞天财瓮（洞天宝钱）、补充进度与最近更新时间，回满倒计时每秒本地更新（到点后刷新核实数值）。
+4. 若卡片报 `1034`，先在米游社 App 打开一次「实时便笺」再刷新；报 `5003`，先到「设备信息」重新申请 `device_fp` 或稍后重试，不要连续点刷新；报登录失效，重新扫码登录。
+5. 没有配置账号、只配置了国际服账号或账号尚未登录时，页面按空状态或对应错误卡片展示，不显示虚假数值。
+
+### 4.2 命令行
+
+```powershell
+# 查询全部账号（只读）
+uv run python main.py note
+
+# 只查询指定账号；或输出 JSON（与 GET /api/daily-note 同结构）
+uv run python main.py note --account main
+uv run python main.py note --json
+
+# 等价别名；全局 -c/--config 需写在子命令之前
+uv run python main.py -c .\config.yaml daily-note --account main
+```
+
+文本输出示例（数值与账号均为虚构）：
+
+```text
+原神实时便笺 · 2026-12-23 20:50:00
+
+账号 main（国服）
+  原神 旅行者（UID 100000001 · 天空岛）
+    原粹树脂    43 / 200    约 20 小时 51 分钟后回满
+    洞天财瓮    120 / 2000（洞天宝钱）    约 2 天 14 小时后回满
+    今日委托 4/4（额外奖励已领取） · 探索派遣 5/5 · 周本折扣 1/3
+
+提示：只读查询，不会修改游戏数据。若遇到人机验证（1034），请先在米游社 App 打开一次「实时便笺」后重试。
+```
+
+错误项在文本中显示为 `!` 行和「提示：」行；`--json` 时**只输出 JSON**（UTF-8 编码，Windows 重定向/管道给脚本也可直接读取；不混入提示语），即 §3.4 的结构，例如：
+
+```json
+{
+  "ok": true, "queried_at": 1798030200,
+  "accounts": [{
+    "name": "main", "region": "cn", "region_label": "国服",
+    "roles": [{
+      "uid": "100000001", "nickname": "旅行者",
+      "server": "cn_gf01", "server_name": "天空岛", "fetched_at": 1798030200,
+      "resin": { "current": 43, "max": 200, "recovery_seconds": 75077, "full_at": 1798105277 },
+      "home_coin": { "current": 120, "max": 2000, "recovery_seconds": 223337, "full_at": 1798253537 },
+      "extra": {
+        "commission": { "finished": 4, "total": 4, "extra_reward": true },
+        "expedition": { "current": 5, "max": 5 },
+        "weekly_boss_discount": { "remaining": 1, "limit": 3 }
+      }
+    }],
+    "errors": []
+  }]
+}
+```
+
+一个角色级错误的形状如下（`retcode` 可能缺失，例如网络异常）：`{"stage": "daily_note", "retcode": 1034, "uid": "100000002", "nickname": "小号", "message": "米游社要求完成人机验证（1034）", "hint": "请先在米游社 App 打开一次「实时便笺」，再回来重试。"}`。`stage` 为 `account` 时通常没有 `uid`/`nickname`/`retcode`；`roles` 阶段通常有 `retcode` 而无 `uid`/`nickname`（异常类错误也可能没有 `retcode`）。
+
+**退出码（最终规则）**：没有配置任何账号（空状态）→ `0`；配置了账号且任意角色成功 → `0`；配置了账号却没有任何可展示角色（全部查询失败、无原神角色、未登录、仅国际服账号等）→ `1`。参数或配置加载异常（含指定账号不存在）也返回 `1`。`note` 不写 `logs/miyouqian.log`、不触发推送；查询中获得的 `device_fp` 与刷新后的 Cookie 会用 `save_config()` 保存（即使查询失败）。
+
+### 4.3 排错速查
+
+| 现象 | 优先检查 |
+| --- | --- |
+| `5003` | 设备信息中 `device_fp` 是否来自服务器/真机导入；重新申请 fp，稍后再试；不要连续刷新；仍失败则停止并等待（可能是设备/IP 层风控） |
+| `1034` | 打开米游社 App →「我的角色 → 实时便笺」一次；等冷却后再试；不要用本功能循环重试 |
+| `-100`/`-111`/`10001` 或提示登录失效 | 程序已尝试 stoken 刷新；仍失败请重新扫码登录（v1 stoken 无法刷新） |
+| `-10001` 刷新后仍出现 | 检查 `x-rpc-app_version`/DS salt 配套、`User-Agent`、`Referer`、设备头；先用签到链路验证请求头 |
+| `home_coin` 为 `null` | 账号未开启尘歌壶，或该账号/接口未返回家园字段；属于正常占位 |
+| Web 打不开/401 | 看终端实际端口；非本机监听或未设密码时按 README 完成 Web 登录/设密码 |
+
+## 5. 限制、风控与隐私
+
+### 5.1 数据与可用性限制
+
+- 便笺是快照，不是实时推送；数据来自米游社战绩接口，可能比游戏内延迟。回满时间以 `recovery_seconds` 与本地时钟换算，系统时间不准会让倒计时与 DS 都不可靠。
+- 上限与积攒速度随账号状态变化；旧资料中的 `max_resin=160`、`max_home_coin=2400` 或本次实测的 200/2000 都只能作为观察值，不能变成硬编码假设。
+- 接口、App 版本、salt 与风控策略都是米哈游可随时调整的外部事实；本 fork 的测试与文档只能描述 2026-12-23 的观察，不保证长期可用。UIGF 的「Genshin 战绩接口可不带 DS」与新实测带 DS2 并行存在，正说明这类事实会变。
+- 本次只覆盖国服原神；国际服、星铁/绝区零便笺、把便笺加入自动签到或推送都不在范围内。
+
+### 5.2 风控边界（不承诺绕过）
+
+- `1034` 是账号级人机验证，`5003` 是设备/风控层拒绝；二者都不是靠改一个请求头、伪造一个 `device_fp` 或切换 UA 就能保证解决的。公开社区经验只能作为排查顺序，不构成绕过承诺。
+- 便笺请求对 5003、1034、10035、10041 不自动重试；角色发现若返回 1034 且账号已开启打码渠道，会沿用既有 `Verifier` 尝试。登录失效只刷新一次。这是为避免连续撞门加重风控记录。请低频、手动使用，不要把它当轮询监控；遇到风控先按提示在 App 内操作或等待。
+- 设备指纹取自 getFp 或用户自己的真机抓包；项目不生成虚假传感器/电量遥测，也不承诺「换设备/换 IP」能解除风控。因使用自动化工具产生的账号风控、数据丢失或其它后果由使用者自行承担（同 README 免责声明）。
+
+### 5.3 隐私与凭据
+
+- `data/credentials.yaml` 保存 `cookie`、`stoken`、`mid`、`stuid`；`config.yaml` 保存 `device.id`、`device.fp` 等设备标识；`logs/` 与 Web 日志可能包含账号名、角色昵称、UID。以上都应视为敏感数据：不要提交、不要发到群里或 issue，不要公开分享截图与请求抓包。仓库 `.gitignore` 已忽略 `config.yaml`、`data/`、`logs/`。
+- 本次新增的 `/api/daily-note` 响应只包含展示所需的账号名/角色/数值/错误，不返回 Cookie、stoken、device_fp。设备信息与既有配置 API 的行为没有变化；Web 控制台在非本机监听时必须设置密码，请勿把它暴露给不可信网络。仅本机访问时也要注意同一台机器上的其他用户与浏览器扩展。
+- 文档、示例与测试数据均为虚构（`main`、`旅行者`、`100000001` 等）；真实 UID 与昵称不应写进提交、文档或公开日志。排查问题时只保留脱敏后的 `retcode`、错误信息与请求阶段。
+- 本项目的 MIT 协议只授予代码层面的权利，不改变 README 的免责声明：仅供学习与个人使用，请勿用于违反米哈游、米游社用户协议的场景。
+
+## 6. 参考来源
+
+**仓库内**
+
+- [README.md](../README.md)（原版米游签功能、部署与免责声明）；核心源码：[auth/login.py](../miyouqian/auth/login.py)、[core/crypto.py](../miyouqian/core/crypto.py)、[core/device.py](../miyouqian/core/device.py)、[core/cookies.py](../miyouqian/core/cookies.py)、[core/verification.py](../miyouqian/core/verification.py)、[core/http.py](../miyouqian/core/http.py)
+- 任务与服务：[tasks/games.py](../miyouqian/tasks/games.py)、[tasks/bbs.py](../miyouqian/tasks/bbs.py)、[service/web.py](../miyouqian/service/web.py)、[service/runner.py](../miyouqian/service/runner.py)、[service/scheduler.py](../miyouqian/service/scheduler.py)、[service/notifier.py](../miyouqian/service/notifier.py)
+- 本次新增：[tasks/daily_note.py](../miyouqian/tasks/daily_note.py)、[service/daily_note.py](../miyouqian/service/daily_note.py)、[tests/test_daily_note.py](../tests/test_daily_note.py)、[tests/test_note_qa.py](../tests/test_note_qa.py)
+
+**协议与社区资料**（以下链接访问于 2026-12-23；接口行为与社区经验请结合实测判断）
+
+- UIGF-org/mihoyo-api-collect：[鉴权（请求头、DS1/DS2）](https://github.com/UIGF-org/mihoyo-api-collect/blob/main/other/authentication.md)、[游戏账号信息：获取实时便笺信息](https://github.com/UIGF-org/mihoyo-api-collect/blob/main/hoyolab/user/game_account_info.md#genshin-dailynote)、[公共错误码](https://github.com/UIGF-org/mihoyo-api-collect/blob/main/other/error_code.md)
+- [OneDragon-Anything/ZenlessZoneZero-OneDragon — miyoushe-api-flow.md（2026-11-03 实测；DS2、请求头、getFp、1034 验证链）](https://github.com/OneDragon-Anything/ZenlessZoneZero-OneDragon/blob/2bbf1338967bd88f535a72e588c9a84cae82e642/docs/develop/one_dragon/mys/miyoushe-api-flow.md)
+- [kingsely666/genshin-resin-widget — README（1034/5003 风控说明）](https://github.com/kingsely666/genshin-resin-widget) 与 [src/api.js（字段回退与请求头）](https://github.com/kingsely666/genshin-resin-widget/blob/main/src/api.js)
+- [thesadru/genshin.py — Genshin chronicle notes model（daily_task、字段名与恢复时间）](https://github.com/thesadru/genshin.py/blob/master/genshin/models/genshin/chronicle/notes.py)
+- [Snap Genshin 文档 — 实时便笺无数据（权限、登录态、本机时间、网络）](https://snap-genshin-docs.pages.dev/documents/FAQ/DailyNote-no-data.html)
+- [原神WIKI — 尘歌壶（洞天宝钱/洞天财瓮、信任等阶与洞天仙力）](https://wiki.biligame.com/ys/%E5%B0%98%E6%AD%8C%E5%A3%B6)
+- [萌娘百科 — 原粹树脂（每 8 分钟 1 点与便笺说明）](https://zh.moegirl.org.cn/%E5%8E%9F%E7%B2%B9%E6%A0%91%E8%84%82)
+- [Genshin-bots/gsuid_core issue #61（getFp 指纹与 5003）](https://github.com/Genshin-bots/gsuid_core/issues/61)、[issue #57（5003 与真实设备信息）](https://github.com/Genshin-bots/gsuid_core/issues/57)
+- [Snap.Hutao.Remastered issue #32（实时便笺 DS2 与 1034 讨论）](https://github.com/SnapHutaoRemasteringProject/Snap.Hutao.Remastered/issues/32)、[Womsxd/MihoyoBBSTools — setting.py（社区公开的 salt 与请求头参考）](https://github.com/Womsxd/MihoyoBBSTools/blob/master/setting.py)
+- 上游与 fork：[Marchen-orz/MiyoQian](https://github.com/Marchen-orz/MiyoQian)、[MoMo-chan-987/MiyoQian](https://github.com/MoMo-chan-987/MiyoQian)

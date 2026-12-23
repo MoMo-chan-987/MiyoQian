@@ -54,6 +54,7 @@ from ..core.region import REGION_CN, REGION_OS, account_region
 from ..overseas.checkin import probe_hoyolab_cookie
 from ..overseas.cookie import parse_hoyolab_cookie
 from ..tasks.shop_exchange import BJT, ShopExchange
+from .daily_note import query_daily_notes
 from .exchange_scheduler import ExchangeScheduler
 from .notifier import send_push, send_task_push, send_exchange_push, send_update_push, push_channels
 from .runner import run_tasks
@@ -588,6 +589,39 @@ class WebApp:
             points = ShopExchange(client, config, account).points()
         self._keep_refreshed_cookie(account, cookie_before)
         return {"points": points}
+
+    def daily_notes(self, account_name: str = "") -> dict[str, Any]:
+        """查询国服原神实时便笺；只读请求，不执行签到或兑换。"""
+
+        account_name = str(account_name or "").strip()
+        with self.lock:
+            config = copy.deepcopy(self.config)
+            before_cookies = {
+                str(account.get("name") or ""): str(account.get("cookie") or "")
+                for account in config.get("accounts") or []
+            }
+            before_device = copy.deepcopy(config.get("device") or {})
+        self.log("开始查询原神实时便笺", "note")
+        result = query_daily_notes(
+            config,
+            account_name or None,
+            emit=lambda message: self.log(message, "note"),
+        )
+        # 查询期间可能用 stoken 刷新了 cookie 或申请了 device_fp。只合并本次发生的字段，
+        # 不整份覆盖 self.config，避免覆盖用户同时保存的其它配置。
+        for account in config.get("accounts") or []:
+            name = str(account.get("name") or "")
+            self._keep_refreshed_cookie(account, before_cookies.get(name, ""))
+        device = config.get("device") or {}
+        if device.get("id") and device.get("id") == before_device.get("id"):
+            fields = ("fp", "fp_source", "fp_time")
+            if any(device.get(key) != before_device.get(key) for key in fields):
+                with self.lock:
+                    live = self.config.get("device") or {}
+                    if live.get("id") == device.get("id"):
+                        live.update({key: device.get(key) for key in fields})
+                        save_config(self.config_path, self.config)
+        return result
 
     def shop_account_meta(self, account_index: int, game_biz: str = "") -> dict[str, Any]:
         account = self._account_by_index(account_index)
@@ -1769,6 +1803,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/status":
                 self.send_json(self.app.status())
+                return
+            if path == "/api/daily-note":
+                try:
+                    self.send_json(self.app.daily_notes(str(first_query(query, "account"))))
+                except ValueError as exc:
+                    self.send_error_json(str(exc), HTTPStatus.BAD_REQUEST)
                 return
             if path == "/api/account/points":
                 self.send_json(self.app.account_points(first_query(query, "uid", "")))

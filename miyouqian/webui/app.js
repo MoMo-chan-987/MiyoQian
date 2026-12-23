@@ -3255,7 +3255,7 @@ function escapeAttr(value) {
   return escapeHtml(value);
 }
 
-const VIEW_ORDER = ["dashboard", "shop"];
+const VIEW_ORDER = ["dashboard", "shop", "note"];
 const VIEW_LEAVE_MS = 130;
 const VIEW_ENTER_MS = 320;
 const VIEW_ANIM_CLASSES = [
@@ -3343,6 +3343,10 @@ function applyViewState(targetView, { direction = "", animateEnter = false } = {
   if (targetView === "shop") renderShopPlans(false);
   if (targetView === "shop" && !shopGoods.length && !shopGoodsLoading) {
     loadShopGoods().catch((error) => showToast(error.message));
+  }
+  if (targetView === "note") {
+    ensureNoteLoaded();
+    updateNoteLive();
   }
   scheduleLogFit();
 }
@@ -4695,6 +4699,844 @@ function refreshDashboard() {
   );
 }
 
+// ---------------------------------------------------------------------------
+// 实时便笺：原粹树脂 / 洞天财瓮（洞天宝钱）
+// ---------------------------------------------------------------------------
+const NOTE_VIEW = "note";
+const NOTE_ERROR_STAGE_LABELS = {
+  account: "账号提示",
+  daily_note: "实时便笺获取失败",
+  roles: "角色列表获取失败",
+  role: "角色查询失败",
+};
+const NOTE_ERROR_FALLBACK_HINT =
+  "可点击「刷新便笺」重试；若仍然失败，请检查账号登录状态或稍后再试。";
+let noteData = null;
+let noteLoading = false;
+let noteError = "";
+let noteRequested = false;
+let noteLoadSeq = 0;
+let noteServerOffset = 0;
+let noteAnnounceTimer = 0;
+
+function noteNow() {
+  return Date.now() / 1000 + noteServerOffset;
+}
+
+function noteNumber(value, fallback = 0) {
+  if (value === null || value === undefined || value === "") return fallback;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : fallback;
+}
+
+function notePad2(value) {
+  return String(value).padStart(2, "0");
+}
+
+function noteFormatDateTime(seconds, { withYear = true, withSeconds = true } = {}) {
+  const ts = noteNumber(seconds, 0);
+  if (ts <= 0) return "";
+  const date = new Date(ts * 1000);
+  if (Number.isNaN(date.getTime())) return "";
+  const datePart = withYear
+    ? `${date.getFullYear()}-${notePad2(date.getMonth() + 1)}-${notePad2(date.getDate())}`
+    : `${notePad2(date.getMonth() + 1)}-${notePad2(date.getDate())}`;
+  const timePart = `${notePad2(date.getHours())}:${notePad2(date.getMinutes())}${
+    withSeconds ? `:${notePad2(date.getSeconds())}` : ""
+  }`;
+  return `${datePart} ${timePart}`;
+}
+
+function noteFormatRemaining(seconds) {
+  const total = Math.max(0, Math.ceil(noteNumber(seconds, 0)));
+  if (total <= 0) return "已回满";
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (days > 0) return `约 ${days} 天 ${hours} 小时 ${minutes} 分 ${secs} 秒后回满`;
+  if (hours > 0) return `约 ${hours} 小时 ${minutes} 分 ${secs} 秒后回满`;
+  if (minutes > 0) return `约 ${minutes} 分 ${secs} 秒后回满`;
+  return `约 ${secs} 秒后回满`;
+}
+
+function noteFormatRemainingShort(seconds) {
+  const total = Math.max(0, Math.ceil(noteNumber(seconds, 0)));
+  if (total <= 0) return "已回满";
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (days > 0) return `${days} 天 ${hours} 小时`;
+  if (hours > 0) return `${hours} 小时 ${minutes} 分`;
+  if (minutes > 0) return `${minutes} 分 ${secs} 秒`;
+  return `${secs} 秒`;
+}
+
+function notePickTone(seed) {
+  const text = String(seed ?? "");
+  let hash = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    hash = (hash * 31 + text.charCodeAt(index)) >>> 0;
+  }
+  return hash % 4;
+}
+
+function noteInitial(value, fallback = "?") {
+  const text = String(value ?? "").trim();
+  if (!text) return fallback;
+  return Array.from(text)[0].toUpperCase();
+}
+
+function noteAccountsOf(data) {
+  return Array.isArray(data?.accounts)
+    ? data.accounts.filter((item) => item && typeof item === "object")
+    : [];
+}
+
+function noteRolesOf(account) {
+  return Array.isArray(account?.roles)
+    ? account.roles.filter((item) => item && typeof item === "object")
+    : [];
+}
+
+function noteErrorsOf(account) {
+  return Array.isArray(account?.errors)
+    ? account.errors.filter((item) => item && typeof item === "object")
+    : [];
+}
+
+function noteQueriedAt(data) {
+  const direct = noteNumber(data?.queried_at, 0);
+  if (direct > 0) return direct;
+  let latest = 0;
+  noteAccountsOf(data).forEach((account) => {
+    noteRolesOf(account).forEach((role) => {
+      latest = Math.max(latest, noteNumber(role.fetched_at, 0));
+    });
+  });
+  return latest;
+}
+
+function noteResourceState(resource, fallbackFetchedAt = 0) {
+  if (!resource || typeof resource !== "object") return null;
+  const current = Math.max(0, noteNumber(resource.current, 0));
+  const max = Math.max(0, noteNumber(resource.max, 0));
+  // max 缺失或为 0 时按「暂无数据」处理，避免出现 0/0 的空进度条
+  if (max <= 0) return null;
+  const recovery = noteNumber(resource.recovery_seconds, null);
+  let fullAt = noteNumber(resource.full_at, 0);
+  if (!fullAt && recovery !== null && recovery > 0) {
+    const fetchedAt = noteNumber(resource.fetched_at, 0) || noteNumber(fallbackFetchedAt, 0);
+    if (fetchedAt > 0) fullAt = fetchedAt + recovery;
+  }
+  const reachedMax = current >= max;
+  const noRecovery = recovery !== null && recovery <= 0;
+  const full = reachedMax || noRecovery || (fullAt > 0 && fullAt <= noteNow());
+  let remaining = 0;
+  if (!full) {
+    if (fullAt > 0) remaining = Math.max(0, fullAt - noteNow());
+    else if (recovery !== null) remaining = Math.max(0, recovery);
+  }
+  return {
+    current,
+    max,
+    full,
+    fullAt: full ? 0 : fullAt,
+    remaining,
+    known: full || fullAt > 0 || recovery !== null,
+  };
+}
+
+function noteNextFullInfo() {
+  if (!noteData) return null;
+  let best = null;
+  let total = 0;
+  let fullCount = 0;
+  const queriedAt = noteQueriedAt(noteData);
+  noteAccountsOf(noteData).forEach((account) => {
+    noteRolesOf(account).forEach((role) => {
+      const fetchedAt = noteNumber(role.fetched_at, 0) || queriedAt;
+      const resources = [
+        ["resin", "原粹树脂", role.resin],
+        ["home_coin", "洞天财瓮", role.home_coin],
+      ];
+      resources.forEach(([kind, label, resource]) => {
+        const state = noteResourceState(resource, fetchedAt);
+        if (!state) return;
+        total += 1;
+        if (state.full || !state.fullAt) {
+          if (state.full) fullCount += 1;
+          return;
+        }
+        const remaining = state.fullAt - noteNow();
+        if (remaining <= 0) {
+          fullCount += 1;
+          return;
+        }
+        if (!best || remaining < best.remaining) {
+          best = {
+            remaining,
+            fullAt: state.fullAt,
+            label,
+            nickname: String(role.nickname ?? "").trim(),
+            kind,
+          };
+        }
+      });
+    });
+  });
+  return { best, total, fullCount };
+}
+
+function noteSummaryStats() {
+  const accounts = noteAccountsOf(noteData);
+  let roleCount = 0;
+  let errorCount = 0;
+  accounts.forEach((account) => {
+    roleCount += noteRolesOf(account).length;
+    errorCount += noteErrorsOf(account).length;
+  });
+  return {
+    accountCount: accounts.length,
+    roleCount,
+    errorCount,
+    queriedAt: noteQueriedAt(noteData),
+  };
+}
+
+function noteSetSummary(id, hintId, value, hint, tone = "") {
+  const strong = $(id);
+  const hintEl = $(hintId);
+  if (strong) strong.textContent = value;
+  if (hintEl) {
+    hintEl.textContent = hint;
+    hintEl.title = hint || "";
+  }
+  const item = strong?.closest?.(".note-summary-item");
+  if (item) {
+    if (tone) item.dataset.tone = tone;
+    else delete item.dataset.tone;
+  }
+}
+
+function noteRenderNextFullSummary() {
+  if (!noteData || noteLoading) return;
+  const info = noteNextFullInfo();
+  if (!info || !info.total) {
+    noteSetSummary("noteSummaryNext", "noteSummaryNextHint", "—", "暂无可计算的数据");
+    return;
+  }
+  if (info.best) {
+    const hint = info.best.nickname
+      ? `${info.best.label} · ${info.best.nickname}`
+      : info.best.label;
+    noteSetSummary(
+      "noteSummaryNext",
+      "noteSummaryNextHint",
+      noteFormatRemainingShort(info.best.remaining),
+      hint,
+    );
+    const hintEl = $("noteSummaryNextHint");
+    if (hintEl) {
+      hintEl.title = `${hint}，预计 ${noteFormatDateTime(info.best.fullAt)} 回满`;
+    }
+    return;
+  }
+  if (info.fullCount >= info.total) {
+    noteSetSummary("noteSummaryNext", "noteSummaryNextHint", "均已回满", "所有资源均已回满", "ok");
+    return;
+  }
+  noteSetSummary("noteSummaryNext", "noteSummaryNextHint", "—", "回满时间未知");
+}
+
+function noteRenderSummary() {
+  if (noteLoading) {
+    noteSetSummary("noteSummaryRoles", "noteSummaryRolesHint", "…", "正在查询");
+    noteSetSummary("noteSummaryNext", "noteSummaryNextHint", "…", "正在查询");
+    noteSetSummary("noteSummaryQueried", "noteSummaryQueriedHint", "…", "正在查询");
+    noteSetSummary("noteSummaryIssues", "noteSummaryIssuesHint", "…", "正在查询");
+    return;
+  }
+  if (!noteData) {
+    if (noteError) {
+      noteSetSummary("noteSummaryRoles", "noteSummaryRolesHint", "—", "查询失败");
+      noteSetSummary("noteSummaryNext", "noteSummaryNextHint", "—", "查询失败");
+      noteSetSummary("noteSummaryQueried", "noteSummaryQueriedHint", "—", "查询失败", "danger");
+      noteSetSummary("noteSummaryIssues", "noteSummaryIssuesHint", "—", "请求失败", "danger");
+    } else {
+      noteSetSummary("noteSummaryRoles", "noteSummaryRolesHint", "—", "等待查询");
+      noteSetSummary("noteSummaryNext", "noteSummaryNextHint", "—", "等待查询");
+      noteSetSummary("noteSummaryQueried", "noteSummaryQueriedHint", "—", "等待查询");
+      noteSetSummary("noteSummaryIssues", "noteSummaryIssuesHint", "—", "等待查询");
+    }
+    return;
+  }
+  const stats = noteSummaryStats();
+  noteSetSummary(
+    "noteSummaryRoles",
+    "noteSummaryRolesHint",
+    `${stats.roleCount} 位`,
+    stats.accountCount ? `${stats.accountCount} 个账号` : "暂无账号",
+  );
+  noteRenderNextFullSummary();
+  const queriedText = noteFormatDateTime(stats.queriedAt, { withYear: false, withSeconds: false });
+  noteSetSummary(
+    "noteSummaryQueried",
+    "noteSummaryQueriedHint",
+    queriedText || "—",
+    queriedText ? "本地时间" : "时间未知",
+  );
+  const queriedStrong = $("noteSummaryQueried");
+  if (queriedStrong) {
+    queriedStrong.title = stats.queriedAt ? noteFormatDateTime(stats.queriedAt) : "";
+  }
+  const issuesText = `${stats.errorCount} 条`;
+  let issuesHint = "暂无提示";
+  let issuesTone = "";
+  if (stats.errorCount) {
+    issuesHint = "请查看下方提示";
+    issuesTone = "warn";
+  } else if (stats.roleCount) {
+    issuesHint = "一切正常";
+    issuesTone = "ok";
+  }
+  noteSetSummary(
+    "noteSummaryIssues",
+    "noteSummaryIssuesHint",
+    issuesText,
+    issuesHint,
+    issuesTone,
+  );
+}
+
+function noteUpdateControls() {
+  const button = $("noteRefreshBtn");
+  if (!button) return;
+  button.disabled = noteLoading;
+  button.classList.toggle("is-loading", noteLoading);
+  const label = $("noteRefreshLabel");
+  if (label) label.textContent = noteLoading ? "查询中…" : "刷新便笺";
+}
+
+function noteResourceHtml(kind, resource, { roleLabel = "", fetchedAt = 0 } = {}) {
+  const isCoin = kind === "home_coin";
+  const title = isCoin ? "洞天财瓮" : "原粹树脂";
+  const icon = isCoin ? "i-teapot" : "i-resin";
+  const kindClass = isCoin ? "note-resource--coin" : "note-resource--resin";
+  const tag = isCoin ? `<span class="note-resource-tag">洞天宝钱</span>` : "";
+  const state = noteResourceState(resource, fetchedAt);
+
+  if (!state) {
+    const emptyTitle = isCoin ? "暂未开启洞天" : "暂未获取到原粹树脂数据";
+    const emptyText = isCoin
+      ? "本次查询没有返回洞天宝钱数据，开启尘歌壶后可在这里查看。"
+      : "接口本次没有返回树脂数据，请稍后刷新重试。";
+    return `<div class="note-resource ${kindClass} note-resource--empty">
+      <div class="note-resource-head">
+        <span class="note-resource-icon" aria-hidden="true"><svg><use href="#${icon}"></use></svg></span>
+        <div class="note-resource-heading"><h4>${title}</h4>${tag}</div>
+      </div>
+      <div class="note-resource-empty">
+        <svg aria-hidden="true"><use href="#i-info"></use></svg>
+        <div>
+          <strong>${emptyTitle}</strong>
+          <span>${emptyText}</span>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  const percent = Math.min(100, Math.max(0, (state.current / state.max) * 100));
+  const percentText = `${Math.round(percent * 10) / 10}%`;
+  const ariaNow = Math.min(state.current, state.max);
+  const ariaLabel = roleLabel ? `${roleLabel}的${title}` : title;
+  let countdownClass = "note-countdown";
+  let countdownAttr = "";
+  let countdownTitle = "";
+  let countdownText = "回满时间未知";
+  if (state.full) {
+    countdownClass += " is-full";
+    countdownAttr = ` data-note-until="0"`;
+    countdownText = "已回满";
+    countdownTitle = "已回满";
+  } else if (state.known && state.fullAt > 0) {
+    countdownAttr = ` data-note-until="${Math.round(state.fullAt)}"`;
+    countdownText = noteFormatRemaining(state.fullAt - noteNow());
+    countdownTitle = `预计 ${noteFormatDateTime(state.fullAt)} 回满`;
+  } else {
+    countdownClass += " is-unknown";
+    countdownText = "回满时间未知";
+    countdownTitle = "接口没有给出回满时间";
+  }
+  const valueText = `${state.current} / ${state.max}，${
+    state.full ? "已回满" : state.known ? countdownText : "回满时间未知"
+  }`;
+  return `<div class="note-resource ${kindClass}">
+    <div class="note-resource-head">
+      <span class="note-resource-icon" aria-hidden="true"><svg><use href="#${icon}"></use></svg></span>
+      <div class="note-resource-heading"><h4>${title}</h4>${tag}</div>
+      <div class="note-resource-amount"><strong>${state.current}</strong><span>/ ${state.max}</span></div>
+    </div>
+    <div class="note-bar" role="progressbar" aria-label="${escapeAttr(ariaLabel)}" aria-valuemin="0" aria-valuemax="${state.max}" aria-valuenow="${ariaNow}" aria-valuetext="${escapeAttr(valueText)}">
+      <span class="note-bar-fill${state.current > 0 ? " has-value" : ""}" style="width:${percentText}"></span>
+    </div>
+    <div class="note-resource-foot">
+      <span class="${countdownClass}"${countdownAttr} title="${escapeAttr(countdownTitle)}">
+        <svg class="note-countdown-clock" aria-hidden="true"><use href="#i-clock"></use></svg>
+        <svg class="note-countdown-check" aria-hidden="true"><use href="#i-check"></use></svg>
+        <span data-note-countdown-text>${escapeHtml(countdownText)}</span>
+      </span>
+    </div>
+  </div>`;
+}
+
+function noteExtraHtml(extra) {
+  const source = extra && typeof extra === "object" ? extra : {};
+  const commission =
+    source.commission && typeof source.commission === "object" ? source.commission : {};
+  const expedition =
+    source.expedition && typeof source.expedition === "object" ? source.expedition : {};
+  const discount =
+    source.weekly_boss_discount && typeof source.weekly_boss_discount === "object"
+      ? source.weekly_boss_discount
+      : {};
+  const finished = Math.max(0, noteNumber(commission.finished, 0));
+  const total = Math.max(0, noteNumber(commission.total, 0));
+  const extraReward = Boolean(commission.extra_reward);
+  const expeditionCurrent = Math.max(0, noteNumber(expedition.current, 0));
+  const expeditionMax = Math.max(0, noteNumber(expedition.max, 0));
+  const bossRemaining = Math.max(0, noteNumber(discount.remaining, 0));
+  const bossLimit = Math.max(0, noteNumber(discount.limit, 0));
+
+  let commissionNote = "暂无委托信息";
+  let commissionNoteClass = "";
+  if (total > 0 || finished > 0) {
+    commissionNote = extraReward ? "额外奖励已领取" : "额外奖励未领取";
+    if (extraReward) commissionNoteClass = " is-ok";
+    else if (finished >= total) commissionNoteClass = " is-warn";
+  }
+  const expeditionNote =
+    expeditionMax > 0 && expeditionCurrent >= expeditionMax
+      ? "已全部派遣"
+      : expeditionCurrent > 0
+        ? "正在派遣"
+        : "暂未派遣";
+  const bossNote =
+    bossRemaining > 0 ? "本周还可减免" : bossLimit > 0 ? "本周已用完" : "暂无折扣信息";
+
+  return `<div class="note-extra" role="group" aria-label="今日进度">
+    <div class="note-extra-item">
+      <span class="note-extra-icon" aria-hidden="true"><svg><use href="#i-clipboard"></use></svg></span>
+      <div class="note-extra-copy">
+        <div class="note-extra-top">
+          <span class="note-extra-label">今日委托</span>
+          <strong class="note-extra-value">${finished}<span> / ${total}</span></strong>
+        </div>
+        <span class="note-extra-note${commissionNoteClass}">${escapeHtml(commissionNote)}</span>
+      </div>
+    </div>
+    <div class="note-extra-item">
+      <span class="note-extra-icon" aria-hidden="true"><svg><use href="#i-compass"></use></svg></span>
+      <div class="note-extra-copy">
+        <div class="note-extra-top">
+          <span class="note-extra-label">探索派遣</span>
+          <strong class="note-extra-value">${expeditionCurrent}<span> / ${expeditionMax}</span></strong>
+        </div>
+        <span class="note-extra-note">${escapeHtml(expeditionNote)}</span>
+      </div>
+    </div>
+    <div class="note-extra-item">
+      <span class="note-extra-icon" aria-hidden="true"><svg><use href="#i-shield"></use></svg></span>
+      <div class="note-extra-copy">
+        <div class="note-extra-top">
+          <span class="note-extra-label">周本折扣</span>
+          <strong class="note-extra-value">${bossRemaining}<span> / ${bossLimit}</span></strong>
+        </div>
+        <span class="note-extra-note">${escapeHtml(bossNote)}</span>
+      </div>
+    </div>
+  </div>`;
+}
+
+function noteRoleHtml(role, accountName, { queriedAt = 0 } = {}) {
+  const nickname = String(role.nickname ?? "").trim() || "未命名角色";
+  const uid = String(role.uid ?? "").trim();
+  const serverName = String(role.server_name ?? role.server ?? "").trim();
+  const fetchedAt = noteNumber(role.fetched_at, 0) || noteNumber(queriedAt, 0);
+  const tone = notePickTone(`${uid}:${nickname}`);
+  const initial = noteInitial(nickname, "旅");
+  const updatedText = fetchedAt > 0 ? `更新于 ${noteFormatDateTime(fetchedAt)}` : "更新时间未知";
+  const roleLabel = uid ? `${nickname}（UID ${uid}）` : nickname;
+  const owner = accountName
+    ? `<span class="note-sep" aria-hidden="true">·</span><span>账号 ${escapeHtml(accountName)}</span>`
+    : "";
+  return `<article class="note-role">
+    <header class="note-role-head">
+      <span class="note-role-avatar note-tone-${tone}" aria-hidden="true">${escapeHtml(initial)}</span>
+      <div class="note-role-copy">
+        <div class="note-role-title-row">
+          <h3>${escapeHtml(nickname)}</h3>
+          ${
+            serverName
+              ? `<span class="note-server"><svg aria-hidden="true"><use href="#i-pin"></use></svg>${escapeHtml(serverName)}</span>`
+              : ""
+          }
+        </div>
+        <p class="note-role-meta">
+          <span class="note-uid">UID ${escapeHtml(uid || "未知")}</span>${owner}
+        </p>
+      </div>
+    </header>
+    <div class="note-resources">
+      ${noteResourceHtml("resin", role.resin, { roleLabel, fetchedAt })}
+      ${noteResourceHtml("home_coin", role.home_coin, { roleLabel, fetchedAt })}
+    </div>
+    ${noteExtraHtml(role.extra)}
+    <footer class="note-role-foot">
+      <span class="note-role-updated"><svg aria-hidden="true"><use href="#i-clock"></use></svg>${escapeHtml(updatedText)}</span>
+    </footer>
+  </article>`;
+}
+
+function noteErrorHtml(error) {
+  const stageKey = String(error?.stage ?? "").trim().toLowerCase();
+  const title = NOTE_ERROR_STAGE_LABELS[stageKey] || "查询提示";
+  const retcode = error?.retcode;
+  const codeText =
+    retcode === null || retcode === undefined || String(retcode).trim() === "" || String(retcode) === "0"
+      ? ""
+      : String(retcode);
+  const message =
+    String(error?.message ?? "").trim() || "本次查询没有返回详细信息，请稍后重试。";
+  const hint = String(error?.hint ?? "").trim() || NOTE_ERROR_FALLBACK_HINT;
+  const nickname = String(error?.nickname ?? "").trim();
+  const uid = String(error?.uid ?? "").trim();
+  const who = [nickname, uid ? `UID ${uid}` : ""].filter(Boolean).join(" · ");
+  const showCode = Boolean(codeText) && !message.includes(codeText);
+  const showHint = hint !== message;
+  return `<article class="note-error" role="alert">
+    <span class="note-error-icon" aria-hidden="true"><svg><use href="#i-alert"></use></svg></span>
+    <div class="note-error-copy">
+      <div class="note-error-head">
+        <strong class="note-error-title">${escapeHtml(title)}</strong>
+        ${who ? `<span class="note-error-who">${escapeHtml(who)}</span>` : ""}
+        ${showCode ? `<span class="note-error-code" title="接口错误码">错误码 ${escapeHtml(codeText)}</span>` : ""}
+      </div>
+      <p class="note-error-message">${escapeHtml(message)}</p>
+      ${
+        showHint
+          ? `<p class="note-error-hint"><svg aria-hidden="true"><use href="#i-info"></use></svg><span>${escapeHtml(hint)}</span></p>`
+          : ""
+      }
+    </div>
+    <button class="ghost note-error-retry" type="button" data-note-action="retry" title="重新查询实时便笺">
+      <svg><use href="#i-refresh"></use></svg><span>重试</span>
+    </button>
+  </article>`;
+}
+
+function noteAccountHtml(account, accountIndex, queriedAt = 0) {
+  const name = String(account.name ?? "").trim() || "未命名账号";
+  const regionLabel = String(account.region_label ?? "").trim();
+  const roles = noteRolesOf(account);
+  const errors = noteErrorsOf(account);
+  const roleHtml = roles
+    .map((role) => noteRoleHtml(role, name, { queriedAt }))
+    .join("");
+  const errorHtml = errors.map((error) => noteErrorHtml(error)).join("");
+  let subHtml = `${roles.length} 位原神角色`;
+  if (errors.length) {
+    subHtml += ` · <span class="note-account-sub-warn">${errors.length} 条提示</span>`;
+  }
+  return `<section class="note-account" aria-labelledby="note-account-title-${accountIndex}">
+    <header class="note-account-head">
+      <span class="note-account-mark" aria-hidden="true">${escapeHtml(noteInitial(name, "账"))}</span>
+      <div class="note-account-copy">
+        <div class="note-account-title-row">
+          <h2 id="note-account-title-${accountIndex}">${escapeHtml(name)}</h2>
+          ${regionLabel ? `<span class="note-account-region">${escapeHtml(regionLabel)}</span>` : ""}
+        </div>
+        <p class="note-account-sub">${subHtml}</p>
+      </div>
+    </header>
+    ${roleHtml ? `<div class="note-role-grid">${roleHtml}</div>` : ""}
+    ${errorHtml ? `<div class="note-error-list">${errorHtml}</div>` : ""}
+    ${
+      !roleHtml && !errorHtml
+        ? `<p class="note-account-empty">该账号下暂无可查询的原神角色，可点击「刷新便笺」稍后重试。</p>`
+        : ""
+    }
+  </section>`;
+}
+
+function noteEmptyHtml(kind) {
+  if (kind === "no-accounts") {
+    return `<div class="note-state note-state--empty">
+      <span class="note-state-icon" aria-hidden="true"><svg><use href="#i-user"></use></svg></span>
+      <h3>还没有可查询的账号</h3>
+      <p>先在「签到」页添加并登录国服账号；绑定原神角色后，这里就会显示原粹树脂与洞天宝钱。</p>
+      <div class="note-state-actions">
+        <button class="primary" type="button" data-note-action="goto-dashboard">
+          <svg><use href="#i-user"></use></svg><span>前往账号管理</span>
+        </button>
+      </div>
+    </div>`;
+  }
+  return `<div class="note-state note-state--empty">
+    <span class="note-state-icon" aria-hidden="true"><svg><use href="#i-note"></use></svg></span>
+    <h3>暂无可查询的原神角色</h3>
+    <p>账号里还没有可用的国服原神角色。请确认账号已登录并绑定角色，然后重新查询或前往账号管理检查。</p>
+    <div class="note-state-actions">
+      <button class="primary" type="button" data-note-action="goto-dashboard">
+        <svg><use href="#i-user"></use></svg><span>前往账号管理</span>
+      </button>
+      <button class="ghost" type="button" data-note-action="retry">
+        <svg><use href="#i-refresh"></use></svg><span>重新查询</span>
+      </button>
+    </div>
+  </div>`;
+}
+
+function noteSkeletonHtml() {
+  const resource = `<div class="note-skeleton-resource">
+    <div class="note-skeleton-row">
+      <span class="sk sk-icon"></span>
+      <span class="sk" style="width:84px"></span>
+      <span class="sk" style="width:62px; margin-left:auto"></span>
+    </div>
+    <span class="sk sk-bar"></span>
+    <div class="note-skeleton-row">
+      <span class="sk" style="width:58%; max-width:150px"></span>
+      <span class="sk" style="width:72px; margin-left:auto"></span>
+    </div>
+  </div>`;
+  const card = `<div class="note-skeleton-card">
+    <div class="note-skeleton-role">
+      <span class="sk sk-avatar"></span>
+      <div class="note-skeleton-role-copy">
+        <span class="sk" style="width:34%; max-width:118px; height:13px"></span>
+        <span class="sk" style="width:52%; max-width:170px"></span>
+      </div>
+    </div>
+    <div class="note-skeleton-resources">${resource}${resource}</div>
+    <div class="note-skeleton-extra">
+      <span class="sk" style="width:76px"></span>
+      <span class="sk" style="width:76px"></span>
+      <span class="sk" style="width:76px"></span>
+    </div>
+  </div>`;
+  return `<div class="note-loading-block">
+    <p class="note-loading"><span class="note-loading-spin" aria-hidden="true"></span><span>正在查询实时便笺…</span></p>
+    <div class="note-skeleton" aria-hidden="true">
+      <div class="note-skeleton-account">
+        <div class="note-skeleton-account-head">
+          <span class="sk sk-account-mark"></span>
+          <div class="note-skeleton-account-copy">
+            <span class="sk" style="width:112px; height:13px"></span>
+            <span class="sk" style="width:150px"></span>
+          </div>
+        </div>
+        <div class="note-skeleton-grid">${card}${card}</div>
+      </div>
+    </div>
+  </div>`;
+}
+
+function noteAnnounce(message) {
+  const el = $("noteAnnouncer");
+  if (!el) return;
+  if (noteAnnounceTimer) clearTimeout(noteAnnounceTimer);
+  el.textContent = "";
+  noteAnnounceTimer = setTimeout(() => {
+    noteAnnounceTimer = 0;
+    const target = $("noteAnnouncer");
+    if (target) target.textContent = message;
+  }, 40);
+}
+
+function noteSilenceAnnouncer() {
+  if (noteAnnounceTimer) {
+    clearTimeout(noteAnnounceTimer);
+    noteAnnounceTimer = 0;
+  }
+  const el = $("noteAnnouncer");
+  if (el) el.textContent = "";
+}
+
+function noteRenderLoadingState() {
+  const host = $("noteContent");
+  if (!host) return;
+  host.setAttribute("aria-busy", "true");
+  host.innerHTML = noteSkeletonHtml();
+  noteAnnounce("正在查询实时便笺。");
+}
+
+function noteRenderReadyState() {
+  const host = $("noteContent");
+  if (!host) return;
+  host.setAttribute("aria-busy", "false");
+  const data = noteData || {};
+  const accounts = noteAccountsOf(data);
+  let roleCount = 0;
+  let errorCount = 0;
+  accounts.forEach((account) => {
+    roleCount += noteRolesOf(account).length;
+    errorCount += noteErrorsOf(account).length;
+  });
+  if (!accounts.length) {
+    host.innerHTML = noteEmptyHtml("no-accounts");
+    noteAnnounce("便笺已更新：还没有可查询的账号。");
+    return;
+  }
+  if (roleCount === 0 && errorCount === 0) {
+    host.innerHTML = noteEmptyHtml("no-roles");
+    noteAnnounce("便笺已更新：暂无可查询的原神角色。");
+    return;
+  }
+  const queriedAt = noteQueriedAt(data);
+  const accountsHtml = accounts
+    .map((account, index) => noteAccountHtml(account, index, queriedAt))
+    .join("");
+  const hint =
+    roleCount === 0 && errorCount > 0
+      ? `<div class="note-inline-hint">
+          <svg aria-hidden="true"><use href="#i-info"></use></svg>
+          <span>本次没有获取到角色数据，下面是查询过程中返回的提示，可稍后重试。</span>
+        </div>`
+      : "";
+  host.innerHTML = `${hint}${accountsHtml}`;
+  noteAnnounce(`便笺已更新：共 ${roleCount} 位角色，${errorCount} 条提示。`);
+}
+
+function noteRenderErrorState() {
+  const host = $("noteContent");
+  if (!host) return;
+  host.setAttribute("aria-busy", "false");
+  host.innerHTML = `<div class="note-state note-state--error" role="alert">
+    <span class="note-state-icon" aria-hidden="true"><svg><use href="#i-alert"></use></svg></span>
+    <h3>便笺加载失败</h3>
+    <p>${escapeHtml(noteError || "查询实时便笺失败，请稍后重试。")}</p>
+    <div class="note-state-actions">
+      <button class="primary" type="button" data-note-action="retry">
+        <svg><use href="#i-refresh"></use></svg><span>重试</span>
+      </button>
+    </div>
+  </div>`;
+}
+
+function noteErrorMessage(error) {
+  const status = Number(error?.status) || 0;
+  const raw = String(error?.message ?? "").trim();
+  if (status === 401 || raw === "未登录") {
+    return "登录状态已失效，请刷新页面重新登录后再试。";
+  }
+  if (error instanceof SyntaxError || /Unexpected token|not valid JSON|JSON/i.test(raw)) {
+    return "服务返回的数据格式异常，请稍后重试。";
+  }
+  if (
+    !raw ||
+    /Failed to fetch|NetworkError|Load failed|fetch failed|Network request failed/i.test(raw)
+  ) {
+    return status ? `查询失败（HTTP ${status}），请稍后重试。` : "无法连接服务，请检查网络后重试。";
+  }
+  return raw;
+}
+
+async function loadDailyNote() {
+  if (noteLoading) return;
+  const seq = ++noteLoadSeq;
+  noteRequested = true;
+  noteLoading = true;
+  noteError = "";
+  noteData = null;
+  noteUpdateControls();
+  noteRenderLoadingState();
+  noteRenderSummary();
+  try {
+    const data = await api("/api/daily-note", { cache: "no-store" });
+    if (seq !== noteLoadSeq) return;
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw new Error("服务返回的数据格式异常，请稍后重试。");
+    }
+    if (data.ok === false) {
+      throw new Error(String(data.error || "便笺查询失败，请稍后重试。"));
+    }
+    noteData = data;
+    const queriedAt = noteQueriedAt(data);
+    noteServerOffset = queriedAt > 0 ? queriedAt - Date.now() / 1000 : 0;
+    noteLoading = false;
+    noteRenderReadyState();
+    noteRenderSummary();
+    if (activeView === NOTE_VIEW) updateNoteLive();
+  } catch (error) {
+    if (seq !== noteLoadSeq) return;
+    noteLoading = false;
+    noteData = null;
+    noteError = noteErrorMessage(error);
+    noteSilenceAnnouncer();
+    noteRenderErrorState();
+    noteRenderSummary();
+  } finally {
+    if (seq === noteLoadSeq) noteUpdateControls();
+  }
+}
+
+function ensureNoteLoaded() {
+  if (noteRequested || noteLoading) return;
+  loadDailyNote();
+}
+
+function updateNoteLive() {
+  if (noteLoading || !noteData || activeView !== NOTE_VIEW) return;
+  noteRenderNextFullSummary();
+  document.querySelectorAll("[data-note-until]").forEach((el) => {
+    const until = noteNumber(el.dataset.noteUntil, 0);
+    const wasFull = until <= 0;
+    const remaining = until > 0 ? until - noteNow() : 0;
+    const isFull = remaining <= 0;
+    el.classList.toggle("is-full", isFull);
+    const text = el.querySelector("[data-note-countdown-text]");
+    if (text) {
+      if (isFull) text.textContent = wasFull ? "已回满" : "已到回满时间";
+      else text.textContent = noteFormatRemaining(remaining);
+    }
+    el.title = isFull
+      ? wasFull
+        ? "已回满"
+        : "按查询时的回满时间推算，请刷新便笺核实当前数值"
+      : `预计 ${noteFormatDateTime(until)} 回满`;
+  });
+}
+
+function bindNoteEvents() {
+  const refresh = $("noteRefreshBtn");
+  if (refresh) {
+    refresh.addEventListener("click", () => {
+      if (noteLoading) return;
+      loadDailyNote();
+    });
+  }
+  const host = $("noteContent");
+  if (host) {
+    host.addEventListener("click", (event) => {
+      const target = event.target?.closest?.("[data-note-action]");
+      if (!target || target.disabled) return;
+      const action = target.dataset.noteAction;
+      if (action === "retry") {
+        loadDailyNote();
+      } else if (action === "goto-dashboard") {
+        switchView("dashboard");
+      }
+    });
+  }
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && activeView === NOTE_VIEW) updateNoteLive();
+    });
+  }
+}
+
 function bindEvents() {
   bindDeviceEvents();
   bindUpdateEvents();
@@ -4703,6 +5545,7 @@ function bindEvents() {
         control.addEventListener("click", (event) => event.stopPropagation());
       });
   bindShopEvents();
+  bindNoteEvents();
   document.addEventListener("change", (event) => {
     if (event.target?.matches?.("[data-account-cloud-game]")) {
       syncAccountCloudBadge(event.target.closest(".account-row"));
@@ -4850,6 +5693,7 @@ function startApp() {
       showToast(error.message);
     });
   setInterval(updateShopCountdowns, 1000);
+  setInterval(updateNoteLive, 1000);
   setInterval(() => {
     refreshStatus().catch((error) => {
       if (isAuthError(error)) {
