@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from typing import Any, Callable, Mapping
 from urllib.parse import quote
@@ -47,12 +48,14 @@ class DailyNoteError(RuntimeError):
         stage: str = "daily_note",
         retcode: int | None = None,
         hint: str = "",
+        trace_id: str = "",
     ) -> None:
         super().__init__(message)
         self.message = message
         self.stage = stage
         self.retcode = retcode
         self.hint = hint
+        self.trace_id = trace_id
 
     def as_dict(self, **context: Any) -> dict[str, Any]:
         payload: dict[str, Any] = {"stage": self.stage}
@@ -60,6 +63,8 @@ class DailyNoteError(RuntimeError):
             payload["retcode"] = self.retcode
         payload["message"] = self.message
         payload["hint"] = self.hint
+        if self.trace_id:
+            payload["trace_id"] = self.trace_id
         for key, value in context.items():
             if value not in (None, ""):
                 payload[key] = value
@@ -200,6 +205,158 @@ def build_note_headers(
     return headers
 
 
+def build_verification_headers(
+    account: Mapping[str, Any],
+    device: Mapping[str, Any],
+    *,
+    query: str = "",
+    body: str = "",
+    trace_id: str = "",
+) -> dict[str, str]:
+    """构造 game_record 人机验证的 create/verify 请求头。
+
+    ``x-rpc-challenge_path`` 必须是触发 1034 的相对业务路径（含 /game_record，不含域名
+    与查询参数），create 与 verify 两步保持一致。POST verify 时 DS2 的 b 必须等于
+    真正发送的 body。
+    """
+
+    headers = build_note_headers(account, device, query)
+    headers.update(
+        {
+            "x-rpc-challenge_path": c.GENSHIN_DAILY_NOTE_VERIFY_PATH,
+            "x-rpc-challenge_game": "2",
+            "x-rpc-page": "/ys",
+        }
+    )
+    if trace_id:
+        headers["x-rpc-challenge_trace"] = trace_id
+    if body:
+        headers["DS"] = crypto.ds_x4(query=query, body=body)
+        headers["Content-Type"] = "application/json; charset=UTF-8"
+    return headers
+
+
+_CAPTCHA_FIELDS = (
+    "gt",
+    "challenge",
+    "new_captcha",
+    "success",
+    "captcha_id",
+    "risk_type",
+    "use_v4",
+    "captcha_version",
+)
+_GEETEST_FIELDS = ("geetest_challenge", "geetest_validate", "geetest_seccode")
+
+
+def create_note_verification(
+    client: ApiClient,
+    account: Mapping[str, Any],
+    device: Mapping[str, Any],
+    *,
+    trace_id: str = "",
+) -> dict[str, Any]:
+    """为被 1034 拦截的 dailyNote 请求申请一次人机验证任务。
+
+    返回前端 ``initGeetest`` / ``initGeetest4`` 需要的公开字段，以及
+    ``version``（v3 或 v4）。不返回任何凭据。
+    """
+
+    query = build_note_query({"is_high": "true"})
+    url = f"{c.GAME_RECORD_CREATE_VERIFICATION_URL}?{query}"
+    headers = build_verification_headers(account, device, query=query, trace_id=trace_id)
+    try:
+        data = client.get_json(url, headers=headers)
+    except ApiError as exc:
+        raise DailyNoteError(
+            "发起人机验证失败，无法连接米游社验证接口",
+            stage="verification",
+            hint=str(exc),
+        ) from exc
+    retcode = _as_int(data.get("retcode"), -1)
+    if retcode != 0:
+        raise make_api_error("verification", int(retcode), str(data.get("message") or ""))
+    payload = data.get("data")
+    if not isinstance(payload, Mapping):
+        raise DailyNoteError(
+            "人机验证初始化结果格式异常",
+            stage="verification",
+            retcode=0,
+            hint="请稍后重试。",
+        )
+    captcha = {
+        key: payload[key]
+        for key in _CAPTCHA_FIELDS
+        if key in payload and payload[key] is not None
+    }
+    is_v4 = bool(captcha.get("use_v4")) or (
+        not captcha.get("challenge")
+        and bool(captcha.get("captcha_id") or (captcha.get("gt") and captcha.get("risk_type")))
+    )
+    if is_v4:
+        captcha["version"] = "v4"
+    elif captcha.get("gt") and captcha.get("challenge"):
+        captcha["version"] = "v3"
+    else:
+        raise DailyNoteError(
+            "人机验证初始化结果缺少必要字段",
+            stage="verification",
+            hint="请稍后重试。",
+        )
+    return captcha
+
+
+def verify_note_verification(
+    client: ApiClient,
+    account: Mapping[str, Any],
+    device: Mapping[str, Any],
+    validate: Mapping[str, Any],
+    *,
+    trace_id: str = "",
+) -> str:
+    """提交滑块验证结果，换取可附带在 dailyNote 请求上的 ``x-rpc-challenge``。"""
+
+    if not isinstance(validate, Mapping):
+        raise ValueError("人机验证结果格式异常，请重新验证")
+    fields: dict[str, str] = {}
+    for key in _GEETEST_FIELDS:
+        value = str(validate.get(key) or "").strip()
+        if not value:
+            raise ValueError("人机验证结果不完整，请重新验证")
+        if len(value) > 2048:
+            raise ValueError("人机验证结果过长，请重新验证")
+        fields[key] = value
+    body = json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
+    headers = build_verification_headers(account, device, body=body, trace_id=trace_id)
+    try:
+        data = client.post_json(
+            c.GAME_RECORD_VERIFY_VERIFICATION_URL,
+            content=body,
+            headers=headers,
+        )
+    except ApiError as exc:
+        raise DailyNoteError(
+            "提交人机验证失败，无法连接米游社验证接口",
+            stage="verification",
+            hint=str(exc),
+        ) from exc
+    retcode = _as_int(data.get("retcode"), -1)
+    if retcode != 0:
+        raise make_api_error("verification", int(retcode), str(data.get("message") or ""))
+    payload = data.get("data")
+    challenge = ""
+    if isinstance(payload, Mapping):
+        challenge = str(payload.get("challenge") or "").strip()
+    if not challenge:
+        raise DailyNoteError(
+            "人机验证已通过，但接口没有返回可用的验证凭证",
+            stage="verification",
+            retcode=0,
+            hint="请重新点击「去验证」再试一次。",
+        )
+    return challenge
+
+
 def make_api_error(stage: str, retcode: int, raw_message: str = "") -> DailyNoteError:
     """把接口错误码翻译成用户能执行下一步的中文提示。"""
 
@@ -212,21 +369,39 @@ def make_api_error(stage: str, retcode: int, raw_message: str = "") -> DailyNote
             hint="请先在 Web 控制台「设备信息」中重新申请 device_fp，或稍后重试；短时间连续重试可能加重风控。",
         )
     if retcode in RISK_RETCODES:
+        hint = "请先在米游社 App 打开一次「实时便笺」，再回来重试。"
+        if retcode == 1034:
+            hint = "可在 Web 控制台的便笺页点击「去验证」完成人工安全验证；也可以先在米游社 App 打开一次「实时便笺」后重试。"
         return DailyNoteError(
             f"米游社要求完成人机验证（{retcode}）",
             stage=stage,
             retcode=retcode,
-            hint="请先在米游社 App 打开一次「实时便笺」，再回来重试。",
+            hint=hint,
         )
     if retcode in AUTH_RETCODES:
-        prefix = "获取原神角色失败" if stage == "roles" else "实时便笺查询失败"
+        prefix = {
+            "roles": "获取原神角色失败",
+            "daily_note": "实时便笺查询失败",
+            "verification": "人机验证提交失败",
+        }.get(stage, "实时便笺查询失败")
         return DailyNoteError(
             f"{prefix}：登录状态可能已失效（{retcode}）",
             stage=stage,
             retcode=retcode,
             hint="请到账号列表重新扫码登录后再试。",
         )
-    prefix = "获取原神角色失败" if stage == "roles" else "实时便笺接口返回异常"
+    if stage == "verification" and retcode == 10306:
+        return DailyNoteError(
+            "安全验证票据无效或已过期（10306）",
+            stage=stage,
+            retcode=retcode,
+            hint="请重新点击「去验证」，完成一次新的安全验证。",
+        )
+    prefix = {
+        "roles": "获取原神角色失败",
+        "daily_note": "实时便笺接口返回异常",
+        "verification": "人机验证提交失败",
+    }.get(stage, "实时便笺接口返回异常")
     message = f"{prefix}（{retcode}）"
     if detail:
         message += f"：{detail}"
@@ -283,12 +458,14 @@ class DailyNoteQuery:
         config: dict[str, Any],
         account: dict[str, Any],
         emit: EmitFn | None = None,
+        challenge: str = "",
     ) -> None:
         self.client = client
         self.config = config
         self.account = account
         self.device = config.get("device") or {}
         self.emit = emit
+        self.challenge = str(challenge or "").strip()
         self.cookie_refreshed = False
         self.verifier = Verifier(client, config, account, self.device, emit=emit)
 
@@ -386,8 +563,22 @@ class DailyNoteQuery:
         query = build_note_query({"role_id": uid, "server": server})
         url = f"{c.GENSHIN_DAILY_NOTE_URL}?{query}"
         headers = build_note_headers(self.account, self.device, query)
+        if self.challenge:
+            headers["x-rpc-challenge"] = self.challenge
+        trace_id = ""
         try:
-            data = self.client.get_json(url, headers=headers)
+            # 真实 ApiClient 能拿到响应头；离线测试的假客户端通常只实现 get_json。
+            get_with_headers = getattr(self.client, "get_json_with_headers", None)
+            if callable(get_with_headers):
+                data, response_headers = get_with_headers(url, headers=headers)
+                if response_headers is not None:
+                    trace_id = str(
+                        response_headers.get("x-trace-id")
+                        or response_headers.get("X-Trace-Id")
+                        or ""
+                    ).strip()
+            else:
+                data = self.client.get_json(url, headers=headers)
         except ApiError as exc:
             raise DailyNoteError(
                 "网络请求失败，无法连接米游社实时便笺接口",
@@ -407,11 +598,16 @@ class DailyNoteQuery:
             return normalize_note(payload, role)
         if retcode in AUTH_RETCODES and allow_refresh and not self.cookie_refreshed and self._refresh_session():
             return self._query_role(role, allow_refresh=False)
-        raise make_api_error(
+        error = make_api_error(
             "daily_note",
             int(retcode if retcode is not None else -1),
             str(data.get("message") or ""),
         )
+        # 1034 的 createVerification 需要被拒响应的 x-trace-id；把它带到错误结构里，
+        # Web 控制台据此申请人工人机验证。
+        if retcode in RISK_RETCODES:
+            error.trace_id = trace_id
+        raise error
 
     def run(self) -> dict[str, Any]:
         """返回 ``{"roles": [...], "errors": [...]}``；单个角色失败不影响其它角色。"""
@@ -437,13 +633,14 @@ class DailyNoteQuery:
         for role in roles:
             uid = str(role.get("game_uid") or role.get("uid") or "").strip()
             nickname = str(role.get("nickname") or "").strip()
+            server = str(role.get("region") or role.get("server") or "").strip()
             label = f"{nickname}({uid})" if nickname else uid
             self._add(f"正在查询原神实时便笺：{label}")
             try:
                 snapshot = self._query_role(role)
             except DailyNoteError as exc:
                 self._add(f"{label} 查询失败：{exc.message}")
-                errors.append(exc.as_dict(uid=uid, nickname=nickname))
+                errors.append(exc.as_dict(uid=uid, nickname=nickname, server=server))
                 continue
             except Exception as exc:  # noqa: BLE001
                 self._add(f"{label} 查询异常：{exc}")
@@ -454,6 +651,7 @@ class DailyNoteQuery:
                         "hint": "请稍后重试。",
                         "uid": uid,
                         "nickname": nickname,
+                        "server": server,
                     }
                 )
                 continue

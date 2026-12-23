@@ -19,10 +19,12 @@ def query_daily_notes(
     config: dict[str, Any],
     account_name: str | None = None,
     emit: Callable[[str], None] | None = None,
+    challenges: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """查询账号绑定的国服原神角色的实时便笺。
 
-    返回结构见 docs/daily-note.md。查询期间可能刷新 cookie 或申请 device_fp，
+    返回结构见 docs/daily-note.md。``challenges`` 是 Web 控制台缓存的、已完成
+    人机验证后拿到的 x-rpc-challenge（按账号名）；CLI 不传。查询期间可能刷新 cookie 或申请 device_fp，
     会直接写回传入的 ``config``；调用方负责落盘（CLI 用 save_config，Web 端合并回配置）。
     只读操作：不会执行签到、兑换或任何游戏内写请求。
     """
@@ -74,11 +76,15 @@ def query_daily_notes(
                 continue
 
             log(f"开始查询账号 {name} 的原神实时便笺")
+            challenge = ""
+            if challenges:
+                challenge = str(challenges.get(name) or "").strip()
             query = DailyNoteQuery(
                 client,
                 config,
                 account,
                 emit=lambda message, prefix=name: log(f"{prefix}：{message}"),
+                challenge=challenge,
             )
             try:
                 outcome = query.run()
@@ -199,5 +205,8 @@ def format_daily_notes_text(result: Mapping[str, Any]) -> str:
             lines.append("  没有可显示的原神实时便笺数据")
 
     lines.append("")
-    lines.append("提示：只读查询，不会修改游戏数据。若遇到人机验证（1034），请先在米游社 App 打开一次「实时便笺」后重试。")
+    lines.append(
+        "提示：只读查询，不会修改游戏数据。若遇到人机验证（1034），"
+        "可在 Web 便笺页点击「去验证」完成人工安全验证；命令行模式请先在米游社 App 打开一次「实时便笺」后重试。"
+    )
     return "\n".join(lines)

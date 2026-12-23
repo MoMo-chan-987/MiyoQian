@@ -53,6 +53,12 @@ from ..core.qq_bot import generate_verify_code
 from ..core.region import REGION_CN, REGION_OS, account_region
 from ..overseas.checkin import probe_hoyolab_cookie
 from ..overseas.cookie import parse_hoyolab_cookie
+from ..tasks.daily_note import (
+    DailyNoteError,
+    RISK_RETCODES,
+    create_note_verification,
+    verify_note_verification,
+)
 from ..tasks.shop_exchange import BJT, ShopExchange
 from .daily_note import query_daily_notes
 from .exchange_scheduler import ExchangeScheduler
@@ -78,6 +84,11 @@ AVATAR_MAX_UIDS = 20
 UPDATE_STARTUP_DELAY_SECONDS = 2.0
 UPDATE_RETRY_ON_ERROR_SECONDS = 15 * 60
 UPDATE_PAGE_CHECK_COOLDOWN_SECONDS = 30.0
+
+# 实时便笺人工人机验证：一次验证任务 10 分钟内有效；验证通过后拿到的
+# x-rpc-challenge 只在内存中短期复用（后续 dailyNote 请求携带），不落盘。
+NOTE_VERIFICATION_TTL_SECONDS = 600
+NOTE_CHALLENGE_TTL_SECONDS = 300
 
 # ---------------------------------------------------------------------------
 # 密码认证工具
@@ -138,6 +149,9 @@ class WebApp:
             lambda message: self.log(message, "exchange"),
         )
         self._sessions: dict[str, float] = {}
+        # 实时便笺 1034 人工验证：id -> 待提交的验证任务；账号名 -> (challenge, 到期 monotonic)
+        self._note_verifications: dict[str, dict[str, Any]] = {}
+        self._note_challenges: dict[str, tuple[str, float]] = {}
         # uid -> (过期时间, 头像地址)，空地址表示这次没取到
         self._avatar_cache: dict[str, tuple[float, str]] = {}
         self._update_stop = threading.Event()
@@ -596,6 +610,12 @@ class WebApp:
         account_name = str(account_name or "").strip()
         with self.lock:
             config = copy.deepcopy(self.config)
+            now_monotonic = time.monotonic()
+            challenges = {
+                name: challenge
+                for name, (challenge, expires_at) in self._note_challenges.items()
+                if expires_at > now_monotonic
+            }
             before_cookies = {
                 str(account.get("name") or ""): str(account.get("cookie") or "")
                 for account in config.get("accounts") or []
@@ -606,7 +626,20 @@ class WebApp:
             config,
             account_name or None,
             emit=lambda message: self.log(message, "note"),
+            challenges=challenges,
         )
+        # 如果带上了 challenge 仍被 1034 拦截，说明它已失效，清掉让用户重新验证。
+        with self.lock:
+            for item in result.get("accounts") or []:
+                name = str(item.get("name") or "")
+                if name not in self._note_challenges:
+                    continue
+                if any(
+                    str(error.get("stage") or "") == "daily_note"
+                    and error.get("retcode") in RISK_RETCODES
+                    for error in item.get("errors") or []
+                ):
+                    self._note_challenges.pop(name, None)
         # 查询期间可能用 stoken 刷新了 cookie 或申请了 device_fp。只合并本次发生的字段，
         # 不整份覆盖 self.config，避免覆盖用户同时保存的其它配置。
         for account in config.get("accounts") or []:
@@ -622,6 +655,132 @@ class WebApp:
                         live.update({key: device.get(key) for key in fields})
                         save_config(self.config_path, self.config)
         return result
+
+    def _prune_note_verifications_locked(self, now_monotonic: float) -> None:
+        expired = [
+            verify_id
+            for verify_id, record in self._note_verifications.items()
+            if float(record.get("expires_monotonic") or 0) <= now_monotonic
+        ]
+        for verify_id in expired:
+            self._note_verifications.pop(verify_id, None)
+
+    def _note_verification_account(self, account_name: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        with self.lock:
+            accounts = self.config.get("accounts") or []
+            account = next(
+                (
+                    item
+                    for item in accounts
+                    if str(item.get("name") or "") == str(account_name or "")
+                ),
+                None,
+            )
+            if account is None:
+                raise ValueError("未找到账号，请刷新便笺后重试")
+            return copy.deepcopy(account), copy.deepcopy(self.config.get("device") or {})
+
+    def start_note_verification(
+        self,
+        account_name: str,
+        uid: str = "",
+        server: str = "",
+        trace_id: str = "",
+    ) -> dict[str, Any]:
+        """为返回 1034 的 dailyNote 请求申请一次人工 Geetest 验证。"""
+
+        account_name = str(account_name or "").strip()
+        uid = str(uid or "").strip()
+        server = str(server or "").strip()
+        trace_id = str(trace_id or "").strip()[:256]
+        if not account_name:
+            raise ValueError("缺少账号信息，请刷新便笺后重试")
+        account, device = self._note_verification_account(account_name)
+        if account_region(account) != REGION_CN:
+            raise ValueError("仅国服账号支持实时便笺人机验证")
+        if not str(account.get("cookie") or "").strip():
+            raise ValueError("账号未登录，请先完成登录后再试")
+        if not devicelib.effective_fp(device):
+            raise ValueError("缺少 device_fp，请先在「设备信息」中重新申请后再试")
+        self.log(f"账号 {account_name} 触发实时便笺人机验证，等待人工完成", "note")
+        with ApiClient(timeout=20.0) as client:
+            try:
+                captcha = create_note_verification(client, account, device, trace_id=trace_id)
+            except DailyNoteError as exc:
+                self.log(f"账号 {account_name} 发起人机验证失败：{exc.message}", "note")
+                message = exc.message + (f"。{exc.hint}" if exc.hint else "")
+                raise ValueError(message) from exc
+            except Exception as exc:
+                self.log(f"账号 {account_name} 发起人机验证异常：{exc}", "note")
+                raise ValueError(f"发起人机验证失败：{exc}") from exc
+        verify_id = secrets.token_urlsafe(24)
+        now_monotonic = time.monotonic()
+        now = time.time()
+        record = {
+            "account": account_name,
+            "uid": uid,
+            "server": server,
+            "trace_id": trace_id,
+            "created_at": now,
+            "expires_monotonic": now_monotonic + NOTE_VERIFICATION_TTL_SECONDS,
+        }
+        with self.lock:
+            self._prune_note_verifications_locked(now_monotonic)
+            self._note_verifications[verify_id] = record
+        self.log(f"账号 {account_name} 的人机验证任务已创建，等待用户在页面完成", "note")
+        return {
+            "ok": True,
+            "id": verify_id,
+            "expires_at": int(now + NOTE_VERIFICATION_TTL_SECONDS),
+            "captcha": captcha,
+        }
+
+    def complete_note_verification(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """提交人工完成的 Geetest 结果，换取并缓存 challenge，供后续便笺查询使用。"""
+
+        if not isinstance(payload, dict):
+            raise ValueError("人机验证结果格式异常")
+        verify_id = str(payload.get("id") or "").strip()
+        if not verify_id:
+            raise ValueError("缺少人机验证任务 ID，请重新发起验证")
+        now_monotonic = time.monotonic()
+        with self.lock:
+            self._prune_note_verifications_locked(now_monotonic)
+            record = self._note_verifications.pop(verify_id, None)
+        if record is None:
+            raise ValueError("人机验证已过期或已使用，请重新点击「去验证」")
+        account_name = str(record.get("account") or "")
+        account, device = self._note_verification_account(account_name)
+        try:
+            with ApiClient(timeout=20.0) as client:
+                challenge = verify_note_verification(
+                    client,
+                    account,
+                    device,
+                    payload,
+                    trace_id=str(record.get("trace_id") or ""),
+                )
+        except DailyNoteError as exc:
+            self.log(f"账号 {account_name} 人机验证失败：{exc.message}", "note")
+            message = exc.message + (f"。{exc.hint}" if exc.hint else "")
+            raise ValueError(message) from exc
+        except ValueError:
+            raise
+        except Exception as exc:
+            self.log(f"账号 {account_name} 人机验证异常：{exc}", "note")
+            raise ValueError(f"人机验证失败：{exc}") from exc
+        with self.lock:
+            self._note_challenges[account_name] = (
+                challenge,
+                time.monotonic() + NOTE_CHALLENGE_TTL_SECONDS,
+            )
+        self.log(f"账号 {account_name} 已完成人机验证，后续便笺请求将携带验证凭证", "note")
+        return {
+            "ok": True,
+            "verified": True,
+            "account": account_name,
+            "expires_at": int(time.time() + NOTE_CHALLENGE_TTL_SECONDS),
+        }
 
     def shop_account_meta(self, account_index: int, game_biz: str = "") -> dict[str, Any]:
         account = self._account_by_index(account_index)
@@ -1862,6 +2021,18 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/config":
                 self.app.set_config(payload)
                 self.send_json({"ok": True})
+                return
+            if path == "/api/daily-note/verification/start":
+                result = self.app.start_note_verification(
+                    str(payload.get("account") or ""),
+                    str(payload.get("uid") or ""),
+                    str(payload.get("server") or ""),
+                    str(payload.get("trace_id") or ""),
+                )
+                self.send_json(result)
+                return
+            if path == "/api/daily-note/verification/complete":
+                self.send_json(self.app.complete_note_verification(payload))
                 return
             if path == "/api/device/import":
                 self.send_json({"ok": True, **self.app.import_device(str(payload.get("text") or ""))})

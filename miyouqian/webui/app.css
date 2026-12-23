@@ -2879,6 +2879,12 @@ a.star-modal-cta svg {
   width: min(360px, calc(100vw - 32px));
 }
 
+.modal-head .icon-only {
+  flex: 0 0 42px;
+  width: 42px;
+  min-width: 42px;
+}
+
 .geetest-box {
   min-height: 260px;
   display: grid;
@@ -4241,6 +4247,18 @@ a.star-modal-cta svg {
   border-color: var(--danger);
   color: var(--danger);
   background: #fff5f5;
+}
+
+.note-error-retry.primary,
+.note-error-retry.primary:hover {
+  border-color: var(--primary);
+  color: #fff;
+  background: var(--primary);
+}
+
+.note-error-retry.primary:hover {
+  border-color: var(--primary-strong);
+  background: var(--primary-strong);
 }
 
 .note-error-retry svg {

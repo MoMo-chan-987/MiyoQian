@@ -38,6 +38,11 @@ GAME_RECORD_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+# 实时便笺触发 1034 后的 game_record 人机验证链。x-rpc-challenge_path 必须与真正
+# 被拦截的业务路径一致，且不包含域名与查询参数（2026-12-23 实测 create 返回 0）。
+GENSHIN_DAILY_NOTE_VERIFY_PATH = "/game_record/app/genshin/api/dailyNote"
+GAME_RECORD_CREATE_VERIFICATION_URL = f"{GAME_RECORD_API}/game_record/app/card/wapi/createVerification"
+GAME_RECORD_VERIFY_VERIFICATION_URL = f"{GAME_RECORD_API}/game_record/app/card/wapi/verifyVerification"
 
 
 def luna_endpoints(api: str, signgame: str) -> dict[str, Any]:

@@ -2751,18 +2751,22 @@ function loadScriptOnce(src) {
   if (loadedScripts.has(src)) return loadedScripts.get(src);
   const promise = new Promise((resolve, reject) => {
     const existing = document.querySelector(`script[src="${src}"]`);
-    if (existing) {
-      resolve();
-      return;
-    }
+    if (existing) existing.remove();
     const script = document.createElement("script");
     script.src = src;
     script.async = true;
     script.onload = () => resolve();
-    script.onerror = () => reject(new Error("安全验证脚本加载失败"));
+    script.onerror = () => {
+      script.remove();
+      reject(new Error("安全验证脚本加载失败"));
+    };
     document.head.appendChild(script);
   });
   loadedScripts.set(src, promise);
+  // 加载失败不缓存 rejection，否则网络恢复后重试会永远失败，只能刷新页面。
+  promise.catch(() => {
+    if (loadedScripts.get(src) === promise) loadedScripts.delete(src);
+  });
   return promise;
 }
 
@@ -2773,7 +2777,7 @@ async function completeAigisChallenge(rawAigis) {
     typeof aigis.data === "string" ? JSON.parse(aigis.data) : aigis.data || {};
   await loadScriptOnce("https://static.geetest.com/static/js/gt.0.4.9.js");
   await loadScriptOnce("https://static.geetest.com/v4/gt4.js");
-  const validate = await showGeetestDialog(data, aigis);
+  const validate = await showGeetestDialog(data, { aigis });
   return `${aigis.session_id};${base64Json(validate)}`;
 }
 
@@ -2781,17 +2785,20 @@ function base64Json(value) {
   return btoa(unescape(encodeURIComponent(JSON.stringify(value))));
 }
 
-function showGeetestDialog(data, aigis) {
+function showGeetestDialog(data, options = {}) {
+  const aigis = options.aigis || {};
+  const title = String(options.title || "安全验证");
+  const subtitle = String(options.subtitle || "请完成验证后继续登录");
   return new Promise((resolve, reject) => {
     const boxId = `geetestBox${Date.now()}`;
     const overlay = document.createElement("div");
     overlay.className = "modal-overlay";
     overlay.innerHTML = `
-      <div class="modal-card geetest-dialog" role="dialog" aria-modal="true" aria-labelledby="geetestDialogTitle">
+      <div class="modal-card geetest-dialog" role="dialog" aria-modal="true" aria-labelledby="geetestDialogTitle" aria-describedby="geetestDialogDesc" tabindex="-1">
         <div class="modal-head">
           <div>
-            <strong id="geetestDialogTitle">安全验证</strong>
-            <p>请完成验证后继续登录</p>
+            <strong id="geetestDialogTitle">${escapeHtml(title)}</strong>
+            <p id="geetestDialogDesc">${escapeHtml(subtitle)}</p>
           </div>
           <button class="ghost icon-only" type="button" data-geetest-cancel title="关闭">
             <svg><use href="#i-x"></use></svg>
@@ -2801,16 +2808,66 @@ function showGeetestDialog(data, aigis) {
       </div>
     `;
     document.body.insertBefore(overlay, document.querySelector(".toast"));
-    const cleanup = () => overlay.remove();
+    const shell = document.querySelector(".shell");
+    const previousFocus = document.activeElement;
+    let closed = false;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      overlay.remove();
+      document.removeEventListener("keydown", onKeydown, true);
+      if (shell) {
+        shell.inert = false;
+        shell.removeAttribute("aria-hidden");
+      }
+      if (previousFocus && previousFocus.isConnected && typeof previousFocus.focus === "function") {
+        previousFocus.focus({ preventScroll: true });
+      }
+    };
     const cancel = () => {
       cleanup();
       reject(new Error("安全验证已取消"));
     };
-    overlay
-      .querySelector("[data-geetest-cancel]")
-      ?.addEventListener("click", cancel);
+    const onKeydown = (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        cancel();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const focusable = Array.from(
+        overlay.querySelectorAll(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), iframe, [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter((element) => element.getClientRects().length > 0);
+      if (!focusable.length) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+      if (!overlay.contains(active)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+        return;
+      }
+      if (event.shiftKey && active === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    if (shell) {
+      shell.inert = true;
+      shell.setAttribute("aria-hidden", "true");
+    }
+    document.addEventListener("keydown", onKeydown, true);
+    const closeButton = overlay.querySelector("[data-geetest-cancel]");
+    closeButton?.addEventListener("click", cancel);
+    closeButton?.focus({ preventScroll: true });
 
-    if ("challenge" in data) {
+    if (data.version !== "v4" && "challenge" in data) {
       if (typeof window.initGeetest !== "function") {
         cancel();
         return;
@@ -2820,7 +2877,7 @@ function showGeetestDialog(data, aigis) {
           gt: data.gt,
           challenge: data.challenge,
           offline: false,
-          new_captcha: true,
+          new_captcha: data.new_captcha ?? true,
           product: "custom",
           area: `#${boxId}`,
           width: "250px",
@@ -2828,6 +2885,12 @@ function showGeetestDialog(data, aigis) {
         },
         (captchaObj) => {
           captchaObj.appendTo(`#${boxId}`);
+          captchaObj.onSuccess(() => {
+            const validate = captchaObj.getValidate();
+            if (!validate) return;
+            cleanup();
+            resolve(validate);
+          });
           captchaObj.onClose(() => {
             const validate = captchaObj.getValidate();
             cleanup();
@@ -2842,21 +2905,25 @@ function showGeetestDialog(data, aigis) {
       return;
     }
 
-    if (typeof window.initGeetest4 !== "function") {
+    const captchaId = data.captcha_id || data.gt;
+    if (typeof window.initGeetest4 !== "function" || !captchaId) {
       cancel();
       return;
     }
+    const initOptions = {
+      captchaId,
+      riskType: data.risk_type || "",
+      product: "popup",
+      nextWidth: "250px",
+      lang: "zho",
+      https: true,
+      protocol: "https",
+    };
+    if (aigis.session_id) {
+      initOptions.userInfo = JSON.stringify({ session_id: aigis.session_id });
+    }
     window.initGeetest4(
-      {
-        captchaId: data.gt,
-        riskType: data.risk_type,
-        product: "popup",
-        nextWidth: "250px",
-        lang: "zho",
-        userInfo: JSON.stringify({ session_id: aigis.session_id }),
-        https: true,
-        protocol: "https",
-      },
+      initOptions,
       (captchaObj) => {
         captchaObj.appendTo(`#${boxId}`);
         captchaObj.onClose(cancel);
@@ -3346,6 +3413,7 @@ function applyViewState(targetView, { direction = "", animateEnter = false } = {
   }
   if (targetView === "note") {
     ensureNoteLoaded();
+    maybeAutoVerifyNote();
     updateNoteLive();
   }
   scheduleLogFit();
@@ -4709,6 +4777,7 @@ const NOTE_ERROR_STAGE_LABELS = {
   roles: "角色列表获取失败",
   role: "角色查询失败",
 };
+const NOTE_VERIFY_RETCODE = 1034;
 const NOTE_ERROR_FALLBACK_HINT =
   "可点击「刷新便笺」重试；若仍然失败，请检查账号登录状态或稍后再试。";
 let noteData = null;
@@ -4718,6 +4787,8 @@ let noteRequested = false;
 let noteLoadSeq = 0;
 let noteServerOffset = 0;
 let noteAnnounceTimer = 0;
+let noteVerifying = false;
+let noteLastVerifySignature = "";
 
 function noteNow() {
   return Date.now() / 1000 + noteServerOffset;
@@ -4804,6 +4875,34 @@ function noteErrorsOf(account) {
   return Array.isArray(account?.errors)
     ? account.errors.filter((item) => item && typeof item === "object")
     : [];
+}
+
+function noteVerificationTargets(data) {
+  const targets = [];
+  noteAccountsOf(data).forEach((account) => {
+    const accountName = String(account.name ?? "").trim();
+    noteErrorsOf(account).forEach((error) => {
+      if (Number(error.retcode) !== NOTE_VERIFY_RETCODE) return;
+      if (String(error.stage ?? "") !== "daily_note") return;
+      const uid = String(error.uid ?? "").trim();
+      targets.push({
+        accountName,
+        error,
+        signature: `${accountName}|${uid}|${NOTE_VERIFY_RETCODE}`,
+      });
+    });
+  });
+  return targets;
+}
+
+function noteFindVerificationTarget(accountName, uid = "") {
+  return (
+    noteVerificationTargets(noteData).find(
+      (target) =>
+        target.accountName === String(accountName || "") &&
+        (!uid || String(target.error.uid ?? "") === String(uid)),
+    ) || null
+  );
 }
 
 function noteQueriedAt(data) {
@@ -5199,7 +5298,7 @@ function noteRoleHtml(role, accountName, { queriedAt = 0 } = {}) {
   </article>`;
 }
 
-function noteErrorHtml(error) {
+function noteErrorHtml(error, accountName = "") {
   const stageKey = String(error?.stage ?? "").trim().toLowerCase();
   const title = NOTE_ERROR_STAGE_LABELS[stageKey] || "查询提示";
   const retcode = error?.retcode;
@@ -5213,6 +5312,10 @@ function noteErrorHtml(error) {
   const nickname = String(error?.nickname ?? "").trim();
   const uid = String(error?.uid ?? "").trim();
   const who = [nickname, uid ? `UID ${uid}` : ""].filter(Boolean).join(" · ");
+  const canVerify =
+    Number(retcode) === NOTE_VERIFY_RETCODE &&
+    String(error?.stage ?? "") === "daily_note" &&
+    Boolean(accountName);
   const showCode = Boolean(codeText) && !message.includes(codeText);
   const showHint = hint !== message;
   return `<article class="note-error" role="alert">
@@ -5230,9 +5333,15 @@ function noteErrorHtml(error) {
           : ""
       }
     </div>
-    <button class="ghost note-error-retry" type="button" data-note-action="retry" title="重新查询实时便笺">
-      <svg><use href="#i-refresh"></use></svg><span>重试</span>
-    </button>
+    ${
+      canVerify
+        ? `<button class="primary note-error-retry" type="button" data-note-action="verify" data-note-account="${escapeAttr(accountName)}" data-note-uid="${escapeAttr(uid)}" title="完成米游社安全验证后重新查询">
+            <svg><use href="#i-shield"></use></svg><span>去验证</span>
+          </button>`
+        : `<button class="ghost note-error-retry" type="button" data-note-action="retry" title="重新查询实时便笺">
+            <svg><use href="#i-refresh"></use></svg><span>重试</span>
+          </button>`
+    }
   </article>`;
 }
 
@@ -5244,7 +5353,7 @@ function noteAccountHtml(account, accountIndex, queriedAt = 0) {
   const roleHtml = roles
     .map((role) => noteRoleHtml(role, name, { queriedAt }))
     .join("");
-  const errorHtml = errors.map((error) => noteErrorHtml(error)).join("");
+  const errorHtml = errors.map((error) => noteErrorHtml(error, name)).join("");
   let subHtml = `${roles.length} 位原神角色`;
   if (errors.length) {
     subHtml += ` · <span class="note-account-sub-warn">${errors.length} 条提示</span>`;
@@ -5443,7 +5552,7 @@ function noteErrorMessage(error) {
   return raw;
 }
 
-async function loadDailyNote() {
+async function loadDailyNote({ autoVerify = true } = {}) {
   if (noteLoading) return;
   const seq = ++noteLoadSeq;
   noteRequested = true;
@@ -5468,7 +5577,13 @@ async function loadDailyNote() {
     noteLoading = false;
     noteRenderReadyState();
     noteRenderSummary();
-    if (activeView === NOTE_VIEW) updateNoteLive();
+    if (!noteVerificationTargets(data).length) {
+      noteLastVerifySignature = "";
+    }
+    if (activeView === NOTE_VIEW) {
+      updateNoteLive();
+      if (autoVerify) maybeAutoVerifyNote();
+    }
   } catch (error) {
     if (seq !== noteLoadSeq) return;
     noteLoading = false;
@@ -5509,11 +5624,88 @@ function updateNoteLive() {
   });
 }
 
+function maybeAutoVerifyNote() {
+  if (activeView !== NOTE_VIEW || noteLoading || noteVerifying || !noteData) return;
+  const next = noteVerificationTargets(noteData).find(
+    (target) => target.signature !== noteLastVerifySignature,
+  );
+  if (!next) return;
+  noteLastVerifySignature = next.signature;
+  startNoteVerification(next.accountName, next.error);
+}
+
+async function startNoteVerification(accountName, error) {
+  if (noteVerifying) return;
+  noteVerifying = true;
+  const payload = {
+    account: String(accountName || ""),
+    uid: String(error?.uid ?? "").trim(),
+    server: String(error?.server ?? "").trim(),
+    trace_id: String(error?.trace_id ?? "").trim(),
+  };
+  showToast("正在发起米游社安全验证…");
+  try {
+    const started = await api("/api/daily-note/verification/start", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (!started?.ok || !started?.id || !started?.captcha) {
+      throw new Error("米游社没有返回有效的验证任务，请稍后重试");
+    }
+    if (activeView !== NOTE_VIEW) {
+      // 申请验证期间用户已切走：不要在其它页面弹窗；清掉去重标记，切回便笺时再自动发起。
+      noteLastVerifySignature = "";
+      return;
+    }
+    await loadScriptOnce("https://static.geetest.com/static/js/gt.0.4.9.js");
+    await loadScriptOnce("https://static.geetest.com/v4/gt4.js");
+    if (activeView !== NOTE_VIEW) {
+      noteLastVerifySignature = "";
+      return;
+    }
+    let validate;
+    try {
+      validate = await showGeetestDialog(started.captcha, {
+        title: "米游社安全验证",
+        subtitle: "请完成安全验证，通过后将自动重新查询实时便笺",
+      });
+    } catch (dialogError) {
+      if (/取消/.test(String(dialogError?.message || ""))) {
+        showToast("已取消安全验证");
+        return;
+      }
+      throw dialogError;
+    }
+    if (!validate || typeof validate !== "object") {
+      throw new Error("安全验证没有返回结果，请重试");
+    }
+    const completed = await api("/api/daily-note/verification/complete", {
+      method: "POST",
+      body: JSON.stringify({
+        id: started.id,
+        geetest_challenge: String(validate.geetest_challenge || validate.challenge || ""),
+        geetest_validate: String(validate.geetest_validate || validate.validate || ""),
+        geetest_seccode: String(validate.geetest_seccode || validate.seccode || ""),
+      }),
+    });
+    if (!completed?.ok) {
+      throw new Error("人机验证未通过，请重试");
+    }
+    showToast("安全验证已通过，正在重新查询实时便笺…");
+    await loadDailyNote({ autoVerify: false });
+  } catch (verifyError) {
+    showToast(`安全验证失败：${verifyError?.message || "请稍后重试"}`);
+  } finally {
+    noteVerifying = false;
+  }
+}
+
 function bindNoteEvents() {
   const refresh = $("noteRefreshBtn");
   if (refresh) {
     refresh.addEventListener("click", () => {
       if (noteLoading) return;
+      noteLastVerifySignature = "";
       loadDailyNote();
     });
   }
@@ -5524,7 +5716,17 @@ function bindNoteEvents() {
       if (!target || target.disabled) return;
       const action = target.dataset.noteAction;
       if (action === "retry") {
+        noteLastVerifySignature = "";
         loadDailyNote();
+      } else if (action === "verify") {
+        const accountName = String(target.dataset.noteAccount || "");
+        const uid = String(target.dataset.noteUid || "");
+        const found = noteFindVerificationTarget(accountName, uid);
+        if (found) {
+          startNoteVerification(found.accountName, found.error);
+        } else {
+          showToast("该验证任务已失效，请点击「刷新便笺」后重试");
+        }
       } else if (action === "goto-dashboard") {
         switchView("dashboard");
       }
